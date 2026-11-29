@@ -4,6 +4,10 @@ NCVC.SDK を用いた KiCad 出力データ読み込みアドインです。RS-2
 
 ![ReadKiCad 読み込み画面](images/image.png)
 
+## ダウンロード
+
+GitHub の [Releases ページ](https://github.com/Altairu/ReadKiCad/releases) からビルド済みの `ReadKiCad.dll` または `ReadKiCad-windows-x64.zip` をダウンロードできます。
+
 ## 主な機能
 
 * 複数ファイル一括インポート
@@ -21,7 +25,7 @@ NCVC.SDK を用いた KiCad 出力データ読み込みアドインです。RS-2
 
 ## 前提条件
 
-* Visual Studio 2026 (`v145` ビルドツール)
+* Visual Studio 2022 / 2026 (C++ ビルドツール)
 * Rust (`rustc` / `cargo`)
 * `NCVC.SDK` のヘッダと 64bit 用 `NCVC.lib`
 
@@ -46,6 +50,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```powershell
 cd rust_core
 cargo test
+```
+
+## リリース作成手順
+
+`v` から始まるバージョンタグをプッシュすると、GitHub Actions が Windows x64 用 `ReadKiCad.dll` および配布アーカイブをビルドして自動で Releases に公開します。
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ## NCVC への導入手順

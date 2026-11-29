@@ -12,3 +12,5 @@ cpp_addin/.vs/
 *.exp
 *.res
 *.aps
+release/
+NCVC.SDK/

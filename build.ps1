@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$SdkDir = ""
+    [string]$SdkDir = "",
+    [string]$PlatformToolset = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,15 +9,33 @@ $rustDir = Join-Path $root "rust_core"
 $slnPath = Join-Path $root "cpp_addin\ReadKiCad.sln"
 
 $msbuild = $null
+$vsMajor = $null
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 if (Test-Path $vswhere) {
-    $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+    $candidate = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+    if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+        $msbuild = $candidate
+    }
+    $verStr = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationVersion | Select-Object -First 1
+    if ($verStr -match '^(\d+)\.') {
+        $vsMajor = [int]$Matches[1]
+    }
 }
+
 if ([string]::IsNullOrWhiteSpace($msbuild) -or -not (Test-Path $msbuild)) {
     $msbuild = "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe"
 }
 if (-not (Test-Path $msbuild)) {
-    throw "MSBuild.exe が見つかりませんでした。Visual Studio 2026 (C++ ビルドツール) を確認してください。"
+    throw "MSBuild.exe が見つかりませんでした。Visual Studio 2022 / 2026 (C++ ビルドツール) を確認してください。"
+}
+
+if ([string]::IsNullOrWhiteSpace($PlatformToolset)) {
+    switch ($vsMajor) {
+        18 { $PlatformToolset = "v145" }
+        17 { $PlatformToolset = "v143" }
+        16 { $PlatformToolset = "v142" }
+        default { $PlatformToolset = "v145" }
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($SdkDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_DIR)) {
@@ -33,8 +52,14 @@ finally {
     Pop-Location
 }
 
-Write-Host "=== C++ アドイン DLL のビルド (Release|x64) ==="
-$msbuildArgs = @($slnPath, "/p:Configuration=Release", "/p:Platform=x64", "/m")
+Write-Host "=== C++ アドイン DLL のビルド (Release|x64, Toolset: $PlatformToolset) ==="
+$msbuildArgs = @(
+    $slnPath,
+    "/p:Configuration=Release",
+    "/p:Platform=x64",
+    "/p:PlatformToolset=$PlatformToolset",
+    "/m"
+)
 if (-not [string]::IsNullOrWhiteSpace($SdkDir)) {
     $msbuildArgs += "/p:NCVC_SDK_DIR=$SdkDir"
 }

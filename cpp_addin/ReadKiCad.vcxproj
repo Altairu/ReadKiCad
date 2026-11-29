@@ -58,7 +58,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>.\ReadKiCad.def</ModuleDefinitionFile>
       <AdditionalLibraryDirectories>$(NCVC_SDK_DIR)\lib\x64;..\..\NCVC.SDK\lib\x64;..\..\_deps\lib\x64;..\rust_core\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>NCVC.lib;readkicad_core.lib;ws2_32.lib;userenv.lib;bcrypt.lib;ntdll.lib;advapi32.lib;comdlg32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>NCVC.lib;readkicad_core.lib;synchronization.lib;ws2_32.lib;userenv.lib;bcrypt.lib;ntdll.lib;advapi32.lib;comdlg32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

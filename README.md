@@ -4,6 +4,8 @@ NCVC.SDK を用いた KiCad 出力データ読み込みアドインです。RS-2
 
 ![ReadKiCad 読み込み画面](images/image.png)
 
+![G コード生成](images/image2.png)
+
 ## ダウンロード
 
 GitHub の [Releases ページ](https://github.com/Altairu/ReadKiCad/releases) からビルド済みの `ReadKiCad.dll` または `ReadKiCad-windows-x64.zip` をダウンロードできます。

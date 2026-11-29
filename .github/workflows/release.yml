@@ -52,7 +52,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "release\stage" | Out-Null
           Copy-Item "cpp_addin\x64\Release\ReadKiCad.dll" "release\ReadKiCad.dll" -Force
+          Copy-Item "ReadKiCad.txt" "release\ReadKiCad.txt" -Force
           Copy-Item "cpp_addin\x64\Release\ReadKiCad.dll" "release\stage\" -Force
+          Copy-Item "ReadKiCad.txt" "release\stage\" -Force
           Copy-Item "README.md" "release\stage\" -Force
           Copy-Item "USAGE.md" "release\stage\" -Force
           Copy-Item "LICENSE" "release\stage\" -Force
@@ -66,6 +68,7 @@ jobs:
           name: ReadKiCad-windows-x64
           path: |
             release/ReadKiCad.dll
+            release/ReadKiCad.txt
             release/ReadKiCad-windows-x64.zip
 
       - name: Create GitHub Release
@@ -74,5 +77,6 @@ jobs:
         with:
           files: |
             release/ReadKiCad.dll
+            release/ReadKiCad.txt
             release/ReadKiCad-windows-x64.zip
           generate_release_notes: true

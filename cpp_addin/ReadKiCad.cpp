@@ -890,9 +890,9 @@ NCADDIN BOOL NCVC_Initialize(LPNCVCINITIALIZE nci)
     }
 
     nci->lpszAddinName = g_szModuleName;
-    nci->lpszCopyright = "ReadKiCad (AltairCAM core)";
-    nci->lpszSupport = "";
-    nci->lpszComment = "KiCad ガーバー・ドリル一括読み込みアドイン（ミラー・アイソレーション対応）";
+    nci->lpszCopyright = "Copyright (c) 2026 Altairu";
+    nci->lpszSupport = "https://github.com/Altairu/ReadKiCad";
+    nci->lpszComment = "KiCad ガーバー / ドリル一括読み込みアドイン（ミラー・アイソレーション・外形タブ・.nci出力対応）";
 
     for (size_t i = 0; i < SIZEOF(g_szFileExt); ++i) {
         NCVC_AddDXFExtensionFunc(g_szFileExt[i], g_szModuleName, g_szSerialFunc);

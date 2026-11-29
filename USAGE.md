@@ -14,7 +14,7 @@ flowchart LR
 ## 導入と認識確認
 
 * GitHub の [Releases ページ](https://github.com/Altairu/ReadKiCad/releases) から `ReadKiCad.dll` または `ReadKiCad-windows-x64.zip` をダウンロードします。
-* 64bit 版 `NCVC.exe` が置かれているフォルダへ `ReadKiCad.dll` をコピーします。
+* 64bit 版 `NCVC.exe` が置かれているフォルダへ `ReadKiCad.dll` と `ReadKiCad.txt` をコピーします。
 * NCVC を起動し、以下の箇所に項目が追加されていることを確認します。
   * `ヘルプ` メニューの `アドイン情報` に `ReadKiCad` が表示されること
   * `ファイル` メニューの `アドイン` 配下に `KiCadデータを開く...` があること

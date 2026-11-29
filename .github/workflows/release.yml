@@ -54,6 +54,7 @@ jobs:
           Copy-Item "cpp_addin\x64\Release\ReadKiCad.dll" "release\ReadKiCad.dll" -Force
           Copy-Item "cpp_addin\x64\Release\ReadKiCad.dll" "release\stage\" -Force
           Copy-Item "README.md" "release\stage\" -Force
+          Copy-Item "USAGE.md" "release\stage\" -Force
           Copy-Item "LICENSE" "release\stage\" -Force
           Copy-Item "THIRD_PARTY_NOTICES.md" "release\stage\" -Force
           Copy-Item "presets" "release\stage\presets" -Recurse -Force

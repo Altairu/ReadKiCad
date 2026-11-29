@@ -8,6 +8,8 @@ NCVC.SDK を用いた KiCad 出力データ読み込みアドインです。RS-2
 
 GitHub の [Releases ページ](https://github.com/Altairu/ReadKiCad/releases) からビルド済みの `ReadKiCad.dll` または `ReadKiCad-windows-x64.zip` をダウンロードできます。
 
+具体的な操作手順や推奨パラメータ、NCVC 側での G コード変換方法については [使い方ガイド (USAGE.md)](USAGE.md) を参照してください。
+
 ## 主な機能
 
 * 複数ファイル一括インポート

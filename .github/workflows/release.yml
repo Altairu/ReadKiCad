@@ -56,6 +56,7 @@ jobs:
           Copy-Item "README.md" "release\stage\" -Force
           Copy-Item "LICENSE" "release\stage\" -Force
           Copy-Item "THIRD_PARTY_NOTICES.md" "release\stage\" -Force
+          Copy-Item "presets" "release\stage\presets" -Recurse -Force
           Compress-Archive -Path "release\stage\*" -DestinationPath "release\ReadKiCad-windows-x64.zip" -Force
 
       - name: Upload build artifact

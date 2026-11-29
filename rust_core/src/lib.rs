@@ -13,6 +13,7 @@ use crate::core::excellon::ExcellonParser;
 use crate::core::geometry::{Bounds, DrillData, Geometry, Point2};
 use crate::core::gerber::GerberParser;
 use crate::core::mirror::{mirror_drill_data, mirror_geometry, MirrorAxis};
+pub use crate::core::nci::{export_nci_and_ncl, RkCuttingParams};
 
 pub const RK_PRIM_POINT: i32 = 0;
 pub const RK_PRIM_LINE: i32 = 1;
@@ -74,6 +75,11 @@ impl Default for RkOptions {
 #[no_mangle]
 pub extern "C" fn rk_default_options() -> RkOptions {
     RkOptions::default()
+}
+
+#[no_mangle]
+pub extern "C" fn rk_default_cutting_params() -> RkCuttingParams {
+    RkCuttingParams::default()
 }
 
 #[repr(C)]
@@ -692,6 +698,70 @@ pub unsafe extern "C" fn rk_free_document(doc: *mut RkDocument) {
     d.capacity = 0;
 }
 
+/// 切削条件テンプレート (.nci) およびレイヤ対応表 (.ncl) を指定フォルダへ書き出す
+#[no_mangle]
+pub unsafe extern "C" fn rk_export_nci_files(
+    output_dir_utf8: *const c_char,
+    ncl_name_utf8: *const c_char,
+    layers_utf8: *const *const c_char,
+    layer_count: usize,
+    params: *const RkCuttingParams,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
+    if output_dir_utf8.is_null() {
+        write_err(err_buf, err_buf_len, "Invalid output directory pointer.");
+        return 0;
+    }
+
+    let cutting_params = if params.is_null() {
+        RkCuttingParams::default()
+    } else {
+        *params
+    };
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let dir_str = CStr::from_ptr(output_dir_utf8)
+            .to_str()
+            .map_err(|_| "出力先フォルダの UTF-8 変換に失敗しました。".to_string())?;
+        let ncl_str = if ncl_name_utf8.is_null() {
+            "pcb_layers.ncl"
+        } else {
+            CStr::from_ptr(ncl_name_utf8)
+                .to_str()
+                .map_err(|_| "NCL ファイル名の UTF-8 変換に失敗しました。".to_string())?
+        };
+
+        let mut layers = Vec::new();
+        if !layers_utf8.is_null() && layer_count > 0 {
+            let ptrs = std::slice::from_raw_parts(layers_utf8, layer_count);
+            for &p in ptrs {
+                if !p.is_null() {
+                    if let Ok(s) = CStr::from_ptr(p).to_str() {
+                        if !s.is_empty() {
+                            layers.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        export_nci_and_ncl(Path::new(dir_str), ncl_str, &layers, &cutting_params)
+    }));
+
+    match result {
+        Ok(Ok(())) => 1,
+        Ok(Err(msg)) => {
+            write_err(err_buf, err_buf_len, &msg);
+            0
+        }
+        Err(_) => {
+            write_err(err_buf, err_buf_len, "Unexpected panic in rk_export_nci_files.");
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1062,5 +1132,33 @@ M02*
         let doc = load_kicad_files(&[sample_edge.as_path()], &opts).unwrap();
         assert!(!doc.primitives.is_empty());
         assert!(doc.primitives.iter().all(|p| cstr_layer(p) == "Edge_Cuts"));
+    }
+
+    #[test]
+    fn test_export_nci_and_ncl_files() {
+        let out_dir = std::env::temp_dir().join("readkicad_nci_export_test");
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let params = rk_default_cutting_params();
+        let layers = vec![
+            "B_Cu_Iso".to_string(),
+            "Edge_Cuts".to_string(),
+            "Drill_D0.80".to_string(),
+        ];
+        export_nci_and_ncl(&out_dir, "pcb_layers.ncl", &layers, &params).unwrap();
+
+        let copper = std::fs::read_to_string(out_dir.join("pcb_copper.nci")).unwrap();
+        let edge = std::fs::read_to_string(out_dir.join("pcb_edge.nci")).unwrap();
+        let drill = std::fs::read_to_string(out_dir.join("pcb_drill.nci")).unwrap();
+        let ncl = std::fs::read_to_string(out_dir.join("pcb_layers.ncl")).unwrap();
+
+        assert!(copper.contains("Spindle") && copper.contains("-0.060"));
+        assert!(edge.contains("Deep                =        1") && edge.contains("DeepFinal"));
+        assert!(drill.contains("DrillZ") && drill.contains("DrillCircle         =        1"));
+        assert!(ncl.contains("B_Cu_Iso, 1, .\\pcb_copper.nci"));
+        assert!(ncl.contains("Edge_Cuts, 1, .\\pcb_edge.nci"));
+        assert!(ncl.contains("Drill_D0.80, 1, .\\pcb_drill.nci"));
+
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

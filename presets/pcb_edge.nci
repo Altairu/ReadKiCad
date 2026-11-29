@@ -1,0 +1,45 @@
+##
+## NCVC: Board Edge / Slot Multi-Pass Cutting Template (ReadKiCad)
+##
+#--> Page:1
+Spindle             =    10000     ; Spindle RPM
+Feed                =       80.000 ; Feed Rate (mm/min)
+ZFeed               =       40.000 ; Z Plunge Rate (mm/min)
+ZG0Stop             =        2.000 ; R-Point (mm)
+ZCut                =       -0.400 ; First Pass Depth (mm)
+G92X                =        0.000 ; G92 X
+G92Y                =        0.000 ; G92 Y
+G92Z                =       10.000 ; G92 Z
+#--> Page:2
+XRev                =        0
+YRev                =        0
+LineAdd             =        0
+LineForm            = "N%04d"
+LineAddType         =        1
+EOB                 = ""
+G90                 =        0
+ZReturn             =        1
+GClip               =        1
+DisableSpindle      =        0
+#--> Page:3
+Dot                 =        0
+FDot                =        0
+ZeroCut             =        1
+CircleCode          =        1
+CircleIJ            =        1
+CircleHalf          =        0
+Ellipse             =        0.500
+EllipseFlg          =        1
+#--> Page:4
+Deep                =        1     ; Multi-pass Z cutting
+DeepFinal           =       -1.700 ; Final Z Depth (mm)
+ZStep               =       -0.400 ; Z Step per Pass (mm)
+DeepAProcess        =        0
+DeepCProcess        =        1
+DeepZProcess        =        1
+DeepFinishSet       =        0
+#--> Page:6
+LayerComment        =        1
+#--> Page:7
+Tolerance           =        0.001
+ToleranceProcess    =        0

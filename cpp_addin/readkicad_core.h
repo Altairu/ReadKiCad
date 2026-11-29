@@ -42,6 +42,25 @@ typedef struct RkOptions {
     double edge_gap_size;
 } RkOptions;
 
+typedef struct RkCuttingParams {
+    int32_t copper_spindle;
+    double copper_feed;
+    double copper_zfeed;
+    double copper_r;
+    double copper_zcut;
+    int32_t edge_spindle;
+    double edge_feed;
+    double edge_zfeed;
+    double edge_r;
+    double edge_deep_final;
+    double edge_zstep;
+    int32_t drill_spindle;
+    double drill_feed;
+    double drill_r;
+    double drill_z;
+    int32_t drill_circle;
+} RkCuttingParams;
+
 typedef struct RkPrimitive {
     int32_t kind;
     char layer[64];
@@ -64,6 +83,7 @@ typedef struct RkDocument {
 } RkDocument;
 
 RkOptions rk_default_options(void);
+RkCuttingParams rk_default_cutting_params(void);
 
 int32_t rk_load_file(
     const char* path_utf8,
@@ -82,6 +102,16 @@ int32_t rk_load_files(
 );
 
 void rk_free_document(RkDocument* doc);
+
+int32_t rk_export_nci_files(
+    const char* output_dir_utf8,
+    const char* ncl_name_utf8,
+    const char* const* layers_utf8,
+    size_t layer_count,
+    const RkCuttingParams* params,
+    char* err_buf,
+    size_t err_buf_len
+);
 
 #ifdef __cplusplus
 }

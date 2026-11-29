@@ -1,0 +1,40 @@
+##
+## NCVC: PCB Drilling Template (ReadKiCad)
+##
+#--> Page:1
+Spindle             =    10000     ; Spindle RPM
+Feed                =       60.000 ; Feed Rate (mm/min)
+ZFeed               =       60.000 ; Z Plunge Rate (mm/min)
+ZG0Stop             =        2.000 ; R-Point (mm)
+ZCut                =       -2.000 ; Cut Depth (mm)
+G92X                =        0.000 ; G92 X
+G92Y                =        0.000 ; G92 Y
+G92Z                =       10.000 ; G92 Z
+#--> Page:2
+XRev                =        0
+YRev                =        0
+LineAdd             =        0
+LineForm            = "N%04d"
+LineAddType         =        1
+EOB                 = ""
+G90                 =        0
+ZReturn             =        1
+GClip               =        1
+DisableSpindle      =        0
+#--> Page:5
+DrillSpindle        =    10000     ; Drill Spindle RPM
+DrillFeed           =       60.000 ; Drill Z Feed (mm/min)
+DrillR              =        2.000 ; Drill R-Point (mm)
+DrillZ              =       -2.000 ; Drill Depth (mm)
+DrillMatch          =        1     ; Ignore duplicate coordinates
+Dwell               =        0
+DwellFormat         =        0
+DrillProcess        =        2     ; Drill only
+DrillZProcess       =        0     ; G81/G82
+DrillCircle         =        1     ; Treat circles as drill holes
+DrillCircleR        =        5.000 ; Max radius (mm)
+DrillSort           =        0     ; Ascending
+DrillBreak          =        1     ; Insert comment per hole size
+DrillCircleProcess  =        1
+#--> Page:6
+LayerComment        =        1

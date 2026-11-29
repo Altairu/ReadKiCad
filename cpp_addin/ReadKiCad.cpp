@@ -28,6 +28,8 @@ static const char* g_szBatchFunc = "ReadKiCad_Batch";
 
 static HMODULE g_hModule = NULL;
 static RkOptions g_options;
+static RkCuttingParams g_cuttingParams;
+static int32_t g_autoExportNci = 0;
 static std::vector<std::string> g_pendingBatchFiles;
 static char g_lastDir[MAX_PATH] = { 0 };
 
@@ -100,6 +102,8 @@ static void RegWriteDouble(HKEY hKey, const char* name, double val)
 static void LoadOptionsFromRegistry(void)
 {
     g_options = rk_default_options();
+    g_cuttingParams = rk_default_cutting_params();
+    g_autoExportNci = 0;
     HKEY hKey = NULL;
     if (NCVC_CreateRegKey(g_szModuleName, &hKey) != ERROR_SUCCESS || !hKey) {
         return;
@@ -118,6 +122,24 @@ static void LoadOptionsFromRegistry(void)
     g_options.edge_margin = RegReadDouble(hKey, "EdgeMargin", g_options.edge_margin);
     g_options.edge_gap_mode = static_cast<int32_t>(RegReadDword(hKey, "EdgeGapMode", static_cast<DWORD>(g_options.edge_gap_mode)));
     g_options.edge_gap_size = RegReadDouble(hKey, "EdgeGapSize", g_options.edge_gap_size);
+
+    g_autoExportNci = static_cast<int32_t>(RegReadDword(hKey, "AutoExportNci", 0));
+    g_cuttingParams.copper_spindle = static_cast<int32_t>(RegReadDword(hKey, "CutCuSpindle", static_cast<DWORD>(g_cuttingParams.copper_spindle)));
+    g_cuttingParams.copper_feed = RegReadDouble(hKey, "CutCuFeed", g_cuttingParams.copper_feed);
+    g_cuttingParams.copper_zfeed = RegReadDouble(hKey, "CutCuZFeed", g_cuttingParams.copper_zfeed);
+    g_cuttingParams.copper_r = RegReadDouble(hKey, "CutCuR", g_cuttingParams.copper_r);
+    g_cuttingParams.copper_zcut = RegReadDouble(hKey, "CutCuZCut", g_cuttingParams.copper_zcut);
+    g_cuttingParams.edge_spindle = static_cast<int32_t>(RegReadDword(hKey, "CutEdSpindle", static_cast<DWORD>(g_cuttingParams.edge_spindle)));
+    g_cuttingParams.edge_feed = RegReadDouble(hKey, "CutEdFeed", g_cuttingParams.edge_feed);
+    g_cuttingParams.edge_zfeed = RegReadDouble(hKey, "CutEdZFeed", g_cuttingParams.edge_zfeed);
+    g_cuttingParams.edge_r = RegReadDouble(hKey, "CutEdR", g_cuttingParams.edge_r);
+    g_cuttingParams.edge_deep_final = RegReadDouble(hKey, "CutEdDeep", g_cuttingParams.edge_deep_final);
+    g_cuttingParams.edge_zstep = RegReadDouble(hKey, "CutEdZStep", g_cuttingParams.edge_zstep);
+    g_cuttingParams.drill_spindle = static_cast<int32_t>(RegReadDword(hKey, "CutDrSpindle", static_cast<DWORD>(g_cuttingParams.drill_spindle)));
+    g_cuttingParams.drill_feed = RegReadDouble(hKey, "CutDrFeed", g_cuttingParams.drill_feed);
+    g_cuttingParams.drill_r = RegReadDouble(hKey, "CutDrR", g_cuttingParams.drill_r);
+    g_cuttingParams.drill_z = RegReadDouble(hKey, "CutDrZ", g_cuttingParams.drill_z);
+    g_cuttingParams.drill_circle = static_cast<int32_t>(RegReadDword(hKey, "CutDrCircle", static_cast<DWORD>(g_cuttingParams.drill_circle)));
 
     ::RegCloseKey(hKey);
 }
@@ -142,6 +164,24 @@ static void SaveOptionsToRegistry(void)
     RegWriteDouble(hKey, "EdgeMargin", g_options.edge_margin);
     RegWriteDword(hKey, "EdgeGapMode", static_cast<DWORD>(g_options.edge_gap_mode));
     RegWriteDouble(hKey, "EdgeGapSize", g_options.edge_gap_size);
+
+    RegWriteDword(hKey, "AutoExportNci", static_cast<DWORD>(g_autoExportNci));
+    RegWriteDword(hKey, "CutCuSpindle", static_cast<DWORD>(g_cuttingParams.copper_spindle));
+    RegWriteDouble(hKey, "CutCuFeed", g_cuttingParams.copper_feed);
+    RegWriteDouble(hKey, "CutCuZFeed", g_cuttingParams.copper_zfeed);
+    RegWriteDouble(hKey, "CutCuR", g_cuttingParams.copper_r);
+    RegWriteDouble(hKey, "CutCuZCut", g_cuttingParams.copper_zcut);
+    RegWriteDword(hKey, "CutEdSpindle", static_cast<DWORD>(g_cuttingParams.edge_spindle));
+    RegWriteDouble(hKey, "CutEdFeed", g_cuttingParams.edge_feed);
+    RegWriteDouble(hKey, "CutEdZFeed", g_cuttingParams.edge_zfeed);
+    RegWriteDouble(hKey, "CutEdR", g_cuttingParams.edge_r);
+    RegWriteDouble(hKey, "CutEdDeep", g_cuttingParams.edge_deep_final);
+    RegWriteDouble(hKey, "CutEdZStep", g_cuttingParams.edge_zstep);
+    RegWriteDword(hKey, "CutDrSpindle", static_cast<DWORD>(g_cuttingParams.drill_spindle));
+    RegWriteDouble(hKey, "CutDrFeed", g_cuttingParams.drill_feed);
+    RegWriteDouble(hKey, "CutDrR", g_cuttingParams.drill_r);
+    RegWriteDouble(hKey, "CutDrZ", g_cuttingParams.drill_z);
+    RegWriteDword(hKey, "CutDrCircle", static_cast<DWORD>(g_cuttingParams.drill_circle));
 
     ::RegCloseKey(hKey);
 }
@@ -228,6 +268,8 @@ static void InitOptionControls(HWND hDlg)
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4g", g_options.edge_gap_size);
     ::SetDlgItemTextA(hDlg, IDC_EDIT_EDGE_GAP_SIZE, buf);
 
+    ::CheckDlgButton(hDlg, IDC_CHK_AUTO_EXPORT_NCI, g_autoExportNci ? BST_CHECKED : BST_UNCHECKED);
+
     UpdateIsolationControlsState(hDlg);
     UpdateEdgeControlsState(hDlg);
 }
@@ -313,7 +355,211 @@ static BOOL ApplyOptionControls(HWND hDlg)
     g_options.edge_margin = edgeMargin;
     g_options.edge_gap_mode = gapMode;
     g_options.edge_gap_size = edgeGapSize;
+    g_autoExportNci = (::IsDlgButtonChecked(hDlg, IDC_CHK_AUTO_EXPORT_NCI) == BST_CHECKED) ? 1 : 0;
     return TRUE;
+}
+
+static void InitCuttingControls(HWND hDlg, const RkCuttingParams& p)
+{
+    char buf[64];
+    auto setDbl = [&](int id, double v) {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4g", v);
+        ::SetDlgItemTextA(hDlg, id, buf);
+    };
+    auto setInt = [&](int id, int v) {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", v);
+        ::SetDlgItemTextA(hDlg, id, buf);
+    };
+
+    setInt(IDC_EDIT_CU_SPINDLE, p.copper_spindle);
+    setDbl(IDC_EDIT_CU_FEED, p.copper_feed);
+    setDbl(IDC_EDIT_CU_ZFEED, p.copper_zfeed);
+    setDbl(IDC_EDIT_CU_R, p.copper_r);
+    setDbl(IDC_EDIT_CU_ZCUT, p.copper_zcut);
+
+    setInt(IDC_EDIT_ED_SPINDLE, p.edge_spindle);
+    setDbl(IDC_EDIT_ED_FEED, p.edge_feed);
+    setDbl(IDC_EDIT_ED_ZFEED, p.edge_zfeed);
+    setDbl(IDC_EDIT_ED_R, p.edge_r);
+    setDbl(IDC_EDIT_ED_DEEP, p.edge_deep_final);
+    setDbl(IDC_EDIT_ED_ZSTEP, p.edge_zstep);
+
+    setInt(IDC_EDIT_DR_SPINDLE, p.drill_spindle);
+    setDbl(IDC_EDIT_DR_FEED, p.drill_feed);
+    setDbl(IDC_EDIT_DR_R, p.drill_r);
+    setDbl(IDC_EDIT_DR_Z, p.drill_z);
+    ::CheckDlgButton(hDlg, IDC_CHK_DR_CIRCLE, p.drill_circle ? BST_CHECKED : BST_UNCHECKED);
+}
+
+static BOOL ApplyCuttingControls(HWND hDlg)
+{
+    RkCuttingParams p = g_cuttingParams;
+    BOOL ok = FALSE;
+
+    int cuSp = static_cast<int>(::GetDlgItemInt(hDlg, IDC_EDIT_CU_SPINDLE, &ok, TRUE));
+    if (!ok || cuSp <= 0) {
+        ::MessageBoxA(hDlg, "銅箔の回転数には正の整数を入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    int edSp = static_cast<int>(::GetDlgItemInt(hDlg, IDC_EDIT_ED_SPINDLE, &ok, TRUE));
+    if (!ok || edSp <= 0) {
+        ::MessageBoxA(hDlg, "外形の回転数には正の整数を入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    int drSp = static_cast<int>(::GetDlgItemInt(hDlg, IDC_EDIT_DR_SPINDLE, &ok, TRUE));
+    if (!ok || drSp <= 0) {
+        ::MessageBoxA(hDlg, "ドリルの回転数には正の整数を入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
+    p.copper_spindle = cuSp;
+    p.edge_spindle = edSp;
+    p.drill_spindle = drSp;
+
+    if (!ReadDoubleEdit(hDlg, IDC_EDIT_CU_FEED, p.copper_feed) || p.copper_feed <= 0.0 ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_CU_ZFEED, p.copper_zfeed) || p.copper_zfeed <= 0.0 ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_CU_R, p.copper_r) ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_CU_ZCUT, p.copper_zcut) || p.copper_zcut > 0.0) {
+        ::MessageBoxA(hDlg, "銅箔の送り速度は正の値、切り込み Z は 0 以下で入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    if (!ReadDoubleEdit(hDlg, IDC_EDIT_ED_FEED, p.edge_feed) || p.edge_feed <= 0.0 ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_ED_ZFEED, p.edge_zfeed) || p.edge_zfeed <= 0.0 ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_ED_R, p.edge_r) ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_ED_DEEP, p.edge_deep_final) || p.edge_deep_final > 0.0 ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_ED_ZSTEP, p.edge_zstep) || p.edge_zstep >= 0.0) {
+        ::MessageBoxA(hDlg, "外形の送り速度は正の値、最終 Z とステップ Z は負の値で入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    if (!ReadDoubleEdit(hDlg, IDC_EDIT_DR_FEED, p.drill_feed) || p.drill_feed <= 0.0 ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_DR_R, p.drill_r) ||
+        !ReadDoubleEdit(hDlg, IDC_EDIT_DR_Z, p.drill_z) || p.drill_z > 0.0) {
+        ::MessageBoxA(hDlg, "ドリルの Z 送りは正の値、穴深さ Z は 0 以下で入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
+    p.drill_circle = (::IsDlgButtonChecked(hDlg, IDC_CHK_DR_CIRCLE) == BST_CHECKED) ? 1 : 0;
+    g_cuttingParams = p;
+    return TRUE;
+}
+
+static BOOL ExportNciFilesToFolder(
+    HWND hOwner,
+    const char* dirAcp,
+    const char* nclNameAcp,
+    const std::vector<std::string>& layers
+)
+{
+    std::string dirUtf8;
+    std::string nclUtf8;
+    if (!ConvertAcpToUtf8(dirAcp, dirUtf8) || !ConvertAcpToUtf8(nclNameAcp, nclUtf8)) {
+        ::MessageBoxA(hOwner, "出力先パスの文字コード変換に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return FALSE;
+    }
+
+    std::vector<std::string> layersUtf8;
+    layersUtf8.reserve(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        std::string u8;
+        if (ConvertAcpToUtf8(layers[i].c_str(), u8)) {
+            layersUtf8.push_back(u8);
+        }
+    }
+    std::vector<const char*> layerPtrs;
+    layerPtrs.reserve(layersUtf8.size());
+    for (size_t i = 0; i < layersUtf8.size(); ++i) {
+        layerPtrs.push_back(layersUtf8[i].c_str());
+    }
+
+    char errBuf[512] = { 0 };
+    if (!rk_export_nci_files(
+            dirUtf8.c_str(),
+            nclUtf8.c_str(),
+            layerPtrs.empty() ? NULL : layerPtrs.data(),
+            layerPtrs.size(),
+            &g_cuttingParams,
+            errBuf,
+            sizeof(errBuf))) {
+        ::MessageBoxA(
+            hOwner,
+            errBuf[0] ? errBuf : ".nci / .ncl ファイルの書き出しに失敗しました。",
+            "ReadKiCad",
+            MB_OK | MB_ICONSTOP
+        );
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static INT_PTR CALLBACK CuttingDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    UNREFERENCED_PARAMETER(lParam);
+    switch (msg) {
+    case WM_INITDIALOG:
+        InitCuttingControls(hDlg, g_cuttingParams);
+        return TRUE;
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_BTN_RESET_CUTTING:
+            InitCuttingControls(hDlg, rk_default_cutting_params());
+            return TRUE;
+
+        case IDC_BTN_EXPORT_NCI: {
+            if (!ApplyCuttingControls(hDlg)) {
+                return TRUE;
+            }
+            SaveOptionsToRegistry();
+
+            char szOut[MAX_PATH] = "pcb_layers.ncl";
+            OPENFILENAMEA ofn;
+            ::ZeroMemory(&ofn, sizeof(ofn));
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hDlg;
+            ofn.lpstrFilter = "NCVC Layer File (*.ncl)\0*.ncl\0All Files (*.*)\0*.*\0\0";
+            ofn.lpstrFile = szOut;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrInitialDir = (g_lastDir[0] != '\0') ? g_lastDir : NULL;
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+            ofn.lpstrDefExt = "ncl";
+
+            if (::GetSaveFileNameA(&ofn)) {
+                char dirPath[MAX_PATH] = { 0 };
+                ::lstrcpynA(dirPath, szOut, sizeof(dirPath));
+                char* slash = strrchr(dirPath, '\\');
+                const char* fileName = "pcb_layers.ncl";
+                if (slash) {
+                    *slash = '\0';
+                    fileName = slash + 1;
+                }
+                std::vector<std::string> emptyLayers;
+                if (ExportNciFilesToFolder(hDlg, dirPath, fileName, emptyLayers)) {
+                    ::MessageBoxA(
+                        hDlg,
+                        "pcb_copper.nci / pcb_edge.nci / pcb_drill.nci と .ncl を書き出しました。",
+                        "ReadKiCad",
+                        MB_OK | MB_ICONINFORMATION
+                    );
+                }
+            }
+            return TRUE;
+        }
+
+        case IDOK:
+            if (!ApplyCuttingControls(hDlg)) {
+                return TRUE;
+            }
+            SaveOptionsToRegistry();
+            ::EndDialog(hDlg, IDOK);
+            return TRUE;
+
+        case IDCANCEL:
+            ::EndDialog(hDlg, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
 }
 
 static void BrowseFileToEdit(HWND hDlg, int editId, const char* filter, const char* defExt)
@@ -390,6 +636,10 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             }
             return TRUE;
 
+        case IDC_BTN_CUTTING_PARAMS:
+            ::DialogBoxParamA(g_hModule, MAKEINTRESOURCEA(IDD_CUTTING_PARAMS), hDlg, CuttingDlgProc, 0);
+            return TRUE;
+
         case IDOK: {
             char copper[MAX_PATH] = { 0 };
             char edge[MAX_PATH] = { 0 };
@@ -450,6 +700,10 @@ static INT_PTR CALLBACK OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARA
             if (HIWORD(wParam) == CBN_SELCHANGE) {
                 UpdateEdgeControlsState(hDlg);
             }
+            return TRUE;
+
+        case IDC_BTN_CUTTING_PARAMS:
+            ::DialogBoxParamA(g_hModule, MAKEINTRESOURCEA(IDD_CUTTING_PARAMS), hDlg, CuttingDlgProc, 0);
             return TRUE;
 
         case IDOK:
@@ -554,7 +808,34 @@ static BOOL LoadPathsToDocument(NCVCHANDLE hDoc, const std::vector<std::string>&
         NCVC_SetDXFCutterOrigin(hDoc, &ptOrg, 1.0, FALSE);
     }
 
+    std::vector<std::string> uniqueLayers;
+    if (bOk && g_autoExportNci) {
+        for (size_t i = 0; i < doc.count; ++i) {
+            std::string layerName(doc.primitives[i].layer);
+            bool exists = false;
+            for (size_t j = 0; j < uniqueLayers.size(); ++j) {
+                if (uniqueLayers[j] == layerName) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists && !layerName.empty()) {
+                uniqueLayers.push_back(layerName);
+            }
+        }
+    }
+
     rk_free_document(&doc);
+
+    if (bOk && g_autoExportNci && !acpPaths.empty()) {
+        char outDir[MAX_PATH] = { 0 };
+        ::lstrcpynA(outDir, acpPaths[0].c_str(), sizeof(outDir));
+        char* slash = strrchr(outDir, '\\');
+        if (slash) {
+            *slash = '\0';
+            ExportNciFilesToFolder(NCVC_GetMainWnd(), outDir, "pcb_layers.ncl", uniqueLayers);
+        }
+    }
 
     if (!bOk) {
         ::MessageBoxA(NCVC_GetMainWnd(), "NCVC への図形データ登録に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);

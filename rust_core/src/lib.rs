@@ -13,7 +13,11 @@ use crate::core::excellon::ExcellonParser;
 use crate::core::geometry::{Bounds, DrillData, Geometry, Point2};
 use crate::core::gerber::GerberParser;
 use crate::core::mirror::{mirror_drill_data, mirror_geometry, MirrorAxis};
-pub use crate::core::nci::{export_nci_and_ncl, RkCuttingParams};
+pub use crate::core::nci::{
+    export_nci_and_ncl, export_nci_and_ncl_with_prefix, render_copper_nci, render_drill_nci,
+    render_edge_nci, render_layers_ncl, render_layers_ncl_with_prefix, sort_and_dedup_layers,
+    RkCuttingParams,
+};
 
 pub const RK_PRIM_POINT: i32 = 0;
 pub const RK_PRIM_LINE: i32 = 1;
@@ -33,6 +37,23 @@ pub const RK_GAP_NONE: i32 = 0;
 pub const RK_GAP_TOP_BOTTOM: i32 = 1;
 pub const RK_GAP_LEFT_RIGHT: i32 = 2;
 pub const RK_GAP_FOUR_SIDES: i32 = 3;
+
+pub const RK_FILE_AUTO: i32 = 0;
+pub const RK_FILE_COPPER: i32 = 1;
+pub const RK_FILE_EDGE: i32 = 2;
+pub const RK_FILE_DRILL: i32 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RkInputFile {
+    pub path_utf8: *const c_char,
+    pub kind: i32,
+}
+
+pub struct InputFileSpec<'a> {
+    pub path: &'a Path,
+    pub kind: i32,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -408,37 +429,61 @@ enum ParsedInput {
     Drill(DrillData),
 }
 
-/// 複数の KiCad 出力ファイル（ガーバー / Excellon ドリル）を一括読み込みして統合変換する
-pub fn load_kicad_files(paths: &[&Path], opts: &RkOptions) -> Result<ConvertedDoc, String> {
-    if paths.is_empty() {
+/// 複数の KiCad 出力ファイル（ガーバー / Excellon ドリル）を種別指定付きで一括読み込みして統合変換する
+pub fn load_kicad_inputs(inputs: &[InputFileSpec], opts: &RkOptions) -> Result<ConvertedDoc, String> {
+    if inputs.is_empty() {
         return Err("入力ファイルが指定されていません。".to_string());
     }
 
-    let mut parsed_items = Vec::with_capacity(paths.len());
+    let mut parsed_items = Vec::with_capacity(inputs.len());
     let mut edge_bounds = Bounds::empty();
     let mut total_bounds = Bounds::empty();
 
-    for &path in paths {
+    for spec in inputs {
+        let path = spec.path;
         let ext_lower = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
 
-        if ext_lower == "drl" || ext_lower == "xln" || ext_lower == "exc" {
-            let drill = ExcellonParser::parse_file(path)?;
-            total_bounds.merge(&drill.bounds());
-            parsed_items.push(ParsedInput::Drill(drill));
-        } else {
-            let geometry = GerberParser::parse_file(path)?;
-            let b = geometry.bounds();
-            total_bounds.merge(&b);
-            if is_edge_cuts_file(path) {
+        match spec.kind {
+            RK_FILE_DRILL => {
+                let drill = ExcellonParser::parse_file(path)?;
+                total_bounds.merge(&drill.bounds());
+                parsed_items.push(ParsedInput::Drill(drill));
+            }
+            RK_FILE_EDGE => {
+                let geometry = GerberParser::parse_file(path)?;
+                let b = geometry.bounds();
+                total_bounds.merge(&b);
                 edge_bounds.merge(&b);
                 parsed_items.push(ParsedInput::Edge(geometry));
-            } else {
+            }
+            RK_FILE_COPPER => {
+                let geometry = GerberParser::parse_file(path)?;
+                let b = geometry.bounds();
+                total_bounds.merge(&b);
                 let layer = infer_copper_layer_name(path);
                 parsed_items.push(ParsedInput::Copper { layer, geometry });
+            }
+            _ => {
+                if ext_lower == "drl" || ext_lower == "xln" || ext_lower == "exc" {
+                    let drill = ExcellonParser::parse_file(path)?;
+                    total_bounds.merge(&drill.bounds());
+                    parsed_items.push(ParsedInput::Drill(drill));
+                } else {
+                    let geometry = GerberParser::parse_file(path)?;
+                    let b = geometry.bounds();
+                    total_bounds.merge(&b);
+                    if is_edge_cuts_file(path) {
+                        edge_bounds.merge(&b);
+                        parsed_items.push(ParsedInput::Edge(geometry));
+                    } else {
+                        let layer = infer_copper_layer_name(path);
+                        parsed_items.push(ParsedInput::Copper { layer, geometry });
+                    }
+                }
             }
         }
     }
@@ -558,6 +603,18 @@ pub fn load_kicad_files(paths: &[&Path], opts: &RkOptions) -> Result<ConvertedDo
     })
 }
 
+/// 複数の KiCad 出力ファイル（ガーバー / Excellon ドリル）を自動判別で一括読み込みして統合変換する
+pub fn load_kicad_files(paths: &[&Path], opts: &RkOptions) -> Result<ConvertedDoc, String> {
+    let specs: Vec<InputFileSpec> = paths
+        .iter()
+        .map(|&p| InputFileSpec {
+            path: p,
+            kind: RK_FILE_AUTO,
+        })
+        .collect();
+    load_kicad_inputs(&specs, opts)
+}
+
 /// 単一ファイルの読み込みラッパー
 pub fn load_kicad_file(path: &Path) -> Result<ConvertedDoc, String> {
     load_kicad_files(&[path], &RkOptions::default())
@@ -567,9 +624,12 @@ unsafe fn write_err(err_buf: *mut c_char, err_buf_len: usize, msg: &str) {
     if err_buf.is_null() || err_buf_len == 0 {
         return;
     }
-    let bytes = msg.as_bytes();
-    let copy_len = bytes.len().min(err_buf_len - 1);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, err_buf, copy_len);
+    let max_bytes = err_buf_len - 1;
+    let mut copy_len = msg.len().min(max_bytes);
+    while copy_len > 0 && !msg.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
+    std::ptr::copy_nonoverlapping(msg.as_bytes().as_ptr() as *const c_char, err_buf, copy_len);
     *err_buf.add(copy_len) = 0;
 }
 
@@ -603,18 +663,18 @@ unsafe fn finish_doc_result(
     }
 }
 
-/// 複数の KiCad 関連ファイルをオプション付きで読み込み、C 側へプリミティブ配列を返す
+/// 種別指定付きで複数の KiCad 関連ファイルを読み込み、C 側へプリミティブ配列を返す
 #[no_mangle]
-pub unsafe extern "C" fn rk_load_files(
-    paths_utf8: *const *const c_char,
-    path_count: usize,
+pub unsafe extern "C" fn rk_load_inputs(
+    inputs: *const RkInputFile,
+    input_count: usize,
     options: *const RkOptions,
     out_doc: *mut RkDocument,
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
-    if paths_utf8.is_null() || path_count == 0 || out_doc.is_null() {
-        write_err(err_buf, err_buf_len, "Invalid pointer or empty path list.");
+    if inputs.is_null() || input_count == 0 || out_doc.is_null() {
+        write_err(err_buf, err_buf_len, "Invalid pointer or empty input list.");
         return 0;
     }
 
@@ -634,21 +694,27 @@ pub unsafe extern "C" fn rk_load_files(
     };
 
     let result = panic::catch_unwind(AssertUnwindSafe(|| -> Result<ConvertedDoc, String> {
-        let raw_ptrs = std::slice::from_raw_parts(paths_utf8, path_count);
-        let mut owned_paths = Vec::with_capacity(path_count);
-        for &ptr in raw_ptrs {
-            if ptr.is_null() {
+        let raw_inputs = std::slice::from_raw_parts(inputs, input_count);
+        let mut owned: Vec<(String, i32)> = Vec::with_capacity(input_count);
+        for item in raw_inputs {
+            if item.path_utf8.is_null() {
                 return Err("Null path pointer encountered.".to_string());
             }
-            let s = CStr::from_ptr(ptr)
+            let s = CStr::from_ptr(item.path_utf8)
                 .to_str()
                 .map_err(|_| "ファイルパスの UTF-8 変換に失敗しました。".to_string())?;
             if !s.is_empty() {
-                owned_paths.push(s.to_string());
+                owned.push((s.to_string(), item.kind));
             }
         }
-        let path_refs: Vec<&Path> = owned_paths.iter().map(|s| Path::new(s.as_str())).collect();
-        load_kicad_files(&path_refs, &opts)
+        let specs: Vec<InputFileSpec> = owned
+            .iter()
+            .map(|(s, kind)| InputFileSpec {
+                path: Path::new(s.as_str()),
+                kind: *kind,
+            })
+            .collect();
+        load_kicad_inputs(&specs, &opts)
     }));
 
     match result {
@@ -658,6 +724,38 @@ pub unsafe extern "C" fn rk_load_files(
             0
         }
     }
+}
+
+/// 複数の KiCad 関連ファイルをオプション付きで読み込み、C 側へプリミティブ配列を返す
+#[no_mangle]
+pub unsafe extern "C" fn rk_load_files(
+    paths_utf8: *const *const c_char,
+    path_count: usize,
+    options: *const RkOptions,
+    out_doc: *mut RkDocument,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
+    if paths_utf8.is_null() || path_count == 0 || out_doc.is_null() {
+        write_err(err_buf, err_buf_len, "Invalid pointer or empty path list.");
+        return 0;
+    }
+    let raw_ptrs = std::slice::from_raw_parts(paths_utf8, path_count);
+    let specs: Vec<RkInputFile> = raw_ptrs
+        .iter()
+        .map(|&p| RkInputFile {
+            path_utf8: p,
+            kind: RK_FILE_AUTO,
+        })
+        .collect();
+    rk_load_inputs(
+        specs.as_ptr(),
+        specs.len(),
+        options,
+        out_doc,
+        err_buf,
+        err_buf_len,
+    )
 }
 
 /// 単一 KiCad ファイルを既定オプションで読み込む
@@ -698,11 +796,12 @@ pub unsafe extern "C" fn rk_free_document(doc: *mut RkDocument) {
     d.capacity = 0;
 }
 
-/// 切削条件テンプレート (.nci) およびレイヤ対応表 (.ncl) を指定フォルダへ書き出す
+/// 切削条件テンプレート (.nci) およびレイヤ対応表 (.ncl) をプレフィックス付きで指定フォルダへ書き出す
 #[no_mangle]
-pub unsafe extern "C" fn rk_export_nci_files(
+pub unsafe extern "C" fn rk_export_nci_files_ex(
     output_dir_utf8: *const c_char,
     ncl_name_utf8: *const c_char,
+    file_prefix_utf8: *const c_char,
     layers_utf8: *const *const c_char,
     layer_count: usize,
     params: *const RkCuttingParams,
@@ -725,11 +824,18 @@ pub unsafe extern "C" fn rk_export_nci_files(
             .to_str()
             .map_err(|_| "出力先フォルダの UTF-8 変換に失敗しました。".to_string())?;
         let ncl_str = if ncl_name_utf8.is_null() {
-            "pcb_layers.ncl"
+            ""
         } else {
             CStr::from_ptr(ncl_name_utf8)
                 .to_str()
                 .map_err(|_| "NCL ファイル名の UTF-8 変換に失敗しました。".to_string())?
+        };
+        let prefix_str = if file_prefix_utf8.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(file_prefix_utf8)
+                .to_str()
+                .map_err(|_| "ファイルプレフィックスの UTF-8 変換に失敗しました。".to_string())?
         };
 
         let mut layers = Vec::new();
@@ -746,7 +852,13 @@ pub unsafe extern "C" fn rk_export_nci_files(
             }
         }
 
-        export_nci_and_ncl(Path::new(dir_str), ncl_str, &layers, &cutting_params)
+        export_nci_and_ncl_with_prefix(
+            Path::new(dir_str),
+            ncl_str,
+            &layers,
+            &cutting_params,
+            prefix_str,
+        )
     }));
 
     match result {
@@ -756,10 +868,33 @@ pub unsafe extern "C" fn rk_export_nci_files(
             0
         }
         Err(_) => {
-            write_err(err_buf, err_buf_len, "Unexpected panic in rk_export_nci_files.");
+            write_err(err_buf, err_buf_len, "Unexpected panic in rk_export_nci_files_ex.");
             0
         }
     }
+}
+
+/// 切削条件テンプレート (.nci) およびレイヤ対応表 (.ncl) を指定フォルダへ書き出す
+#[no_mangle]
+pub unsafe extern "C" fn rk_export_nci_files(
+    output_dir_utf8: *const c_char,
+    ncl_name_utf8: *const c_char,
+    layers_utf8: *const *const c_char,
+    layer_count: usize,
+    params: *const RkCuttingParams,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
+    rk_export_nci_files_ex(
+        output_dir_utf8,
+        ncl_name_utf8,
+        std::ptr::null(),
+        layers_utf8,
+        layer_count,
+        params,
+        err_buf,
+        err_buf_len,
+    )
 }
 
 #[cfg(test)]
@@ -1160,5 +1295,326 @@ M02*
         assert!(ncl.contains("Drill_D0.80, 1, .\\pcb_drill.nci"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn test_gerber_dark_clear_dark_order() {
+        // Dark -> Clear -> Dark の順で描画したとき、最後の Dark が残ることを検証
+        let gbr = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,4.000000*%
+%ADD11C,2.000000*%
+%ADD12C,1.000000*%
+%LPD*%
+D10*
+X0Y0D03*
+%LPC*%
+D11*
+X0Y0D03*
+%LPD*%
+D12*
+X0Y0D03*
+M02*
+";
+        let mut parser = GerberParser::new();
+        let geom = parser.parse(gbr);
+        let contours = generate_copper_contours(&geom, 0.05, 0.0);
+        // 外側リング + 内側円 (半径0.5) が生成されるため 3 輪郭以上存在する
+        assert!(contours.len() >= 3, "contours={}", contours.len());
+        let has_center_island = contours.iter().any(|loop_pts| {
+            let max_x = loop_pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            let min_x = loop_pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            (max_x - 0.5).abs() < 0.05 && (min_x - (-0.5)).abs() < 0.05
+        });
+        assert!(has_center_island);
+    }
+
+    #[test]
+    fn test_gerber_aperture_hole_and_macro_negative() {
+        let gbr = "\
+%FSLAX46Y46*%
+%MOMM*%
+%AMTESTMAC*
+21,1,2.0+$1,1.0,0,0,0*
+%
+%ADD10C,2.000000X0.800000*%
+%ADD11TESTMAC,-0.5*%
+D10*
+X0Y0D03*
+D11*
+X10000000Y0D03*
+M02*
+";
+        let mut parser = GerberParser::new();
+        let geom = parser.parse(gbr);
+        let contours = generate_copper_contours(&geom, 0.05, 0.0);
+        // D10 ドーナツ (外円 + 内穴) と D11 矩形 (幅1.5) の計 3 輪郭
+        assert_eq!(contours.len(), 3);
+        let has_macro_rect = contours.iter().any(|loop_pts| {
+            let min_x = loop_pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let max_x = loop_pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            (min_x - 9.25).abs() < 0.05 && (max_x - 10.75).abs() < 0.05
+        });
+        assert!(has_macro_rect);
+    }
+
+    #[test]
+    fn test_gerber_g40_not_comment_and_combined_g_codes() {
+        let gbr = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.100000*%
+G40*
+D10*
+X10000000Y0D02*
+G01G74G03X0Y10000000I10000000J0D01*
+M02*
+";
+        let mut parser = GerberParser::new();
+        let geom = parser.parse(gbr);
+        assert_eq!(geom.arcs.len(), 1);
+        let arc = &geom.arcs[0];
+        assert!(!arc.clockwise);
+        // (10, 0) -> (0, 10) への CCW 90度円弧の中心は (0, 0)
+        assert!((arc.center.x - 0.0).abs() < 1e-4, "cx={}", arc.center.x);
+        assert!((arc.center.y - 0.0).abs() < 1e-4, "cy={}", arc.center.y);
+    }
+
+    #[test]
+    fn test_excellon_inch_tz_lz_incremental_and_routing_slot() {
+        // 1. INCH (既定 2:4) + TZ 整数座標 + G91 インクリメンタル + ルーティングスロット
+        let drl_tz = "\
+M48
+INCH,TZ
+T1C0.040
+%
+T1
+X010000Y005000
+G91
+X005000Y005000
+G90
+G00X020000Y010000
+M15
+G01X025000Y010000
+M16
+G05
+M30
+";
+        let mut parser = ExcellonParser::new();
+        let data = parser.parse(drl_tz);
+        assert_eq!(data.holes.len(), 2);
+        // 1 inch = 25.4mm, 0.5 inch = 12.7mm
+        assert!((data.holes[0].position.x - 25.4).abs() < 1e-3);
+        assert!((data.holes[0].position.y - 12.7).abs() < 1e-3);
+        assert!((data.holes[1].position.x - 38.1).abs() < 1e-3);
+        assert!((data.holes[1].position.y - 25.4).abs() < 1e-3);
+        assert_eq!(data.slots.len(), 1);
+        assert!((data.slots[0].start.x - 50.8).abs() < 1e-3);
+        assert!((data.slots[0].end.x - 63.5).abs() < 1e-3);
+
+        // 2. M71 (METRIC 3:3) + LZ 整数座標: X012 は 012.000mm
+        let drl_lz = "\
+M48
+M71
+METRIC,LZ
+T1C0.800
+%
+T1
+X012Y005
+M30
+";
+        let mut parser_lz = ExcellonParser::new();
+        let data_lz = parser_lz.parse(drl_lz);
+        assert_eq!(data_lz.holes.len(), 1);
+        assert!((data_lz.holes[0].position.x - 12.0).abs() < 1e-3);
+        assert!((data_lz.holes[0].position.y - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_edge_circle_cutout_and_l_shape_gaps() {
+        // 1. 外周矩形 [0, 30]x[0, 20] + 内部円くり抜き (cx=15, cy=10, r=3) + 外側カット (1mm径 -> 片側0.5mm)
+        let gbr_cutout = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.050000*%
+%ADD11C,6.000000*%
+D10*
+X0Y0D02*
+X30000000Y0D01*
+X30000000Y20000000D01*
+X0Y20000000D01*
+X0Y0D01*
+D11*
+X15000000Y10000000D03*
+M02*
+";
+        let mut parser = GerberParser::new();
+        let geom = parser.parse(gbr_cutout);
+        let paths = generate_edge_cuts_paths(
+            &geom,
+            EdgeCutMode::Outside,
+            1.0,
+            0.0,
+            EdgeGapMode::TopBottom,
+            2.0,
+            0.05,
+            0.0,
+        );
+        // 外周の上下にタブが入り、さらに内部穴が閉ループで残る
+        assert!(paths.len() >= 2, "paths={}", paths.len());
+        let has_inner_hole = paths.iter().any(|pts| {
+            let min_x = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let max_x = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            // 半径3の穴が内側へ0.5オフセット -> 半径2.5 -> X範囲 [12.5, 17.5]
+            min_x > 11.5 && max_x < 18.5
+        });
+        assert!(has_inner_hole);
+
+        // 2. L字型基板で TopBottom タブを有効にしても、中央の内側水平辺 (y=10) が切れないこと
+        let gbr_l = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.050000*%
+D10*
+X0Y0D02*
+X20000000Y0D01*
+X20000000Y10000000D01*
+X10000000Y10000000D01*
+X10000000Y20000000D01*
+X0Y20000000D01*
+X0Y0D01*
+M02*
+";
+        let mut parser_l = GerberParser::new();
+        let geom_l = parser_l.parse(gbr_l);
+        let paths_l = generate_edge_cuts_paths(
+            &geom_l,
+            EdgeCutMode::Outside,
+            1.0,
+            0.0,
+            EdgeGapMode::TopBottom,
+            2.0,
+            0.05,
+            0.0,
+        );
+        // 外周は底辺 y=-0.5 の1箇所だけ分割（上辺 y=20.5 は x=10 付近にないため）され、
+        // L字内側の水平段差 (y=9.5..10.5, x=10..15) は分割されず繋がっている
+        let has_intact_inner_step = paths_l.iter().any(|pts| {
+            pts.windows(2).any(|w| {
+                let y_mid = (w[0].y + w[1].y) * 0.5;
+                let x_lo = w[0].x.min(w[1].x);
+                let x_hi = w[0].x.max(w[1].x);
+                (y_mid - 10.5).abs() < 0.2 && x_lo < 10.6 && x_hi > 19.0
+            })
+        });
+        assert!(has_intact_inner_step);
+    }
+
+    #[test]
+    fn test_explicit_input_kind_override() {
+        let gbr = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.050000*%
+D10*
+X0Y0D02*
+X10000000Y0D01*
+X10000000Y10000000D01*
+X0Y10000000D01*
+X0Y0D01*
+M02*
+";
+        let dir = std::env::temp_dir();
+        let ambiguous_edge = dir.join("myboard.gbr");
+        let ambiguous_cu = dir.join("profile_cu.gbr");
+        std::fs::write(&ambiguous_edge, gbr).unwrap();
+        std::fs::write(&ambiguous_cu, gbr).unwrap();
+
+        let specs = [
+            InputFileSpec {
+                path: ambiguous_edge.as_path(),
+                kind: RK_FILE_EDGE,
+            },
+            InputFileSpec {
+                path: ambiguous_cu.as_path(),
+                kind: RK_FILE_COPPER,
+            },
+        ];
+        let doc = load_kicad_inputs(&specs, &RkOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&ambiguous_edge);
+        let _ = std::fs::remove_file(&ambiguous_cu);
+
+        assert!(doc.primitives.iter().any(|p| cstr_layer(p) == "Edge_Cuts"));
+        assert!(doc.primitives.iter().any(|p| cstr_layer(p) == "Copper"));
+    }
+
+    #[test]
+    fn test_ncl_layer_order_and_prefix_export() {
+        let out_dir = std::env::temp_dir().join("readkicad_nci_prefix_test");
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let params = rk_default_cutting_params();
+        let layers = vec![
+            "Edge_Cuts".to_string(),
+            "Drill_D1.20".to_string(),
+            "Slot_D1.00".to_string(),
+            "Drill_D0.40".to_string(),
+            "B_Cu_Iso".to_string(),
+            "Edge_Cuts".to_string(),
+        ];
+        export_nci_and_ncl_with_prefix(&out_dir, "", &layers, &params, "MyBoard").unwrap();
+
+        assert!(out_dir.join("MyBoard_copper.nci").exists());
+        assert!(out_dir.join("MyBoard_edge.nci").exists());
+        assert!(out_dir.join("MyBoard_drill.nci").exists());
+        let ncl = std::fs::read_to_string(out_dir.join("MyBoard_layers.ncl")).unwrap();
+        let lines: Vec<&str> = ncl
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("B_Cu_Iso, 1, .\\MyBoard_copper.nci"));
+        assert!(lines[1].starts_with("Drill_D0.40, 1, .\\MyBoard_drill.nci"));
+        assert!(lines[2].starts_with("Drill_D1.20, 1, .\\MyBoard_drill.nci"));
+        assert!(lines[3].starts_with("Slot_D1.00, 1, .\\MyBoard_edge.nci"));
+        assert!(lines[4].starts_with("Edge_Cuts, 1, .\\MyBoard_edge.nci"));
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn test_presets_match_default_render() {
+        let presets_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("presets");
+        let params = rk_default_cutting_params();
+        let cu_preset = std::fs::read_to_string(presets_dir.join("pcb_copper.nci")).unwrap();
+        let ed_preset = std::fs::read_to_string(presets_dir.join("pcb_edge.nci")).unwrap();
+        let dr_preset = std::fs::read_to_string(presets_dir.join("pcb_drill.nci")).unwrap();
+
+        let norm = |s: &str| -> Vec<String> {
+            s.replace("\r\n", "\n")
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+
+        assert_eq!(norm(&cu_preset), norm(&render_copper_nci(&params)));
+        assert_eq!(norm(&ed_preset), norm(&render_edge_nci(&params)));
+        assert_eq!(norm(&dr_preset), norm(&render_drill_nci(&params)));
+    }
+
+    #[test]
+    fn test_write_err_utf8_boundary_safe() {
+        let mut buf = [0 as c_char; 8];
+        let msg = "日本語エラーメッセージ";
+        unsafe { write_err(buf.as_mut_ptr(), buf.len(), msg) };
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        let s = cstr.to_str().expect("valid UTF-8");
+        assert!(!s.is_empty());
+        assert!(s.len() <= 7);
     }
 }

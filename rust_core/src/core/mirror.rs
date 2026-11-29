@@ -83,6 +83,7 @@ pub fn mirror_geometry(geo: &Geometry, axis: MirrorAxis, reference: f64) -> Geom
         arcs,
         circles,
         polygons,
+        draw_order: geo.draw_order.clone(),
     }
 }
 

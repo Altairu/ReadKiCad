@@ -2,8 +2,13 @@ name: Build and Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -24,6 +29,30 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify version consistency
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content "rust_core\Cargo.toml" -Raw
+          if ($cargoToml -notmatch 'version\s*=\s*"([^"]+)"') {
+            throw "Version not found in rust_core/Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          $rcText = Get-Content "cpp_addin\ReadKiCad.rc" -Raw
+          if ($rcText -notmatch 'VALUE "ProductVersion",\s*"([^"]+)"') {
+            throw "ProductVersion not found in cpp_addin/ReadKiCad.rc"
+          }
+          $rcVer = $Matches[1]
+          if ($cargoVer -ne $rcVer) {
+            throw "Version mismatch: Cargo.toml=$cargoVer vs ReadKiCad.rc=$rcVer"
+          }
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tagVer = $env:GITHUB_REF -replace '^refs/tags/v', ''
+            if ($tagVer -ne $cargoVer) {
+              throw "Tag version mismatch: tag=v$tagVer vs Cargo.toml=$cargoVer"
+            }
+          }
+          Write-Host "Version check passed: $cargoVer"
 
       - name: Run Rust unit tests
         working-directory: rust_core

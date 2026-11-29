@@ -14,6 +14,8 @@
 #define IDC_BTN_BROWSE_EDGE     1004
 #define IDC_EDIT_DRILL          1005
 #define IDC_BTN_BROWSE_DRILL    1006
+#define IDC_EDIT_DRILL_NPTH     1007
+#define IDC_BTN_BROWSE_DRILL_NPTH 1008
 
 #define IDC_COMBO_MIRROR        1010
 #define IDC_CHK_ISOLATION       1011
@@ -53,3 +55,4 @@
 
 #define IDC_BTN_RESET_CUTTING   1046
 #define IDC_BTN_EXPORT_NCI      1047
+#define IDC_CHK_PREFIX_NCI      1048

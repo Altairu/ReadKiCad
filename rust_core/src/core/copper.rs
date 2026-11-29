@@ -9,7 +9,9 @@ use i_overlay::mesh::float::outline::offset::OutlineOffset;
 use i_overlay::mesh::float::stroke::offset::StrokeOffset;
 use i_overlay::mesh::float::style::{LineCap, LineJoin, OutlineStyle, StrokeStyle};
 
-use crate::core::geometry::{Geometry, Point2, Polarity};
+use crate::core::geometry::{
+    ArcSegment, CircleShape, DrawRef, Geometry, Point2, Polarity, PolygonShape, Segment,
+};
 use crate::core::gerber::GerberParser;
 
 pub type ShapesF64 = Vec<Vec<Vec<[f64; 2]>>>;
@@ -109,113 +111,179 @@ pub(crate) fn simplify_open_path(pts: &[Point2], tol: f64) -> Vec<Point2> {
     rdp_recursive(pts, tol)
 }
 
-/// ガーバー幾何データから統一銅箔領域（Dark 結合から Clear 除外）を構築する
+fn segment_to_shapes(seg: &Segment) -> ShapesF64 {
+    let w = if seg.width > 1e-4 { seg.width } else { 0.01 };
+    let path = [[seg.start.x, seg.start.y], [seg.end.x, seg.end.y]];
+    let style = StrokeStyle::new(w)
+        .start_cap(LineCap::Round(0.25))
+        .end_cap(LineCap::Round(0.25))
+        .line_join(LineJoin::Round(0.25));
+    let mut out = Vec::new();
+    for mut shape in path.stroke_as::<i64>(style, false) {
+        if let Some(outer) = shape.first_mut() {
+            *outer = ensure_ccw(std::mem::take(outer));
+        }
+        out.push(shape);
+    }
+    out
+}
+
+fn arc_to_shapes(arc: &ArcSegment, arc_resolution: f64) -> ShapesF64 {
+    let pts = GerberParser::sample_arc_points(
+        arc.start,
+        arc.end,
+        arc.center,
+        arc.clockwise,
+        arc_resolution,
+    );
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let coords: Vec<[f64; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
+    let w = if arc.width > 1e-4 { arc.width } else { 0.01 };
+    let style = StrokeStyle::new(w)
+        .start_cap(LineCap::Round(0.25))
+        .end_cap(LineCap::Round(0.25))
+        .line_join(LineJoin::Round(0.25));
+    let mut out = Vec::new();
+    for mut shape in coords.stroke_as::<i64>(style, false) {
+        if let Some(outer) = shape.first_mut() {
+            *outer = ensure_ccw(std::mem::take(outer));
+        }
+        out.push(shape);
+    }
+    out
+}
+
+fn circle_to_shapes(circle: &CircleShape, arc_resolution: f64) -> ShapesF64 {
+    if circle.radius <= 1e-5 {
+        return Vec::new();
+    }
+    let steps = ((2.0 * PI * circle.radius / arc_resolution).ceil() as usize).clamp(16, 64);
+    let mut contour = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let ang = 2.0 * PI * (i as f64) / (steps as f64);
+        contour.push([
+            circle.center.x + circle.radius * ang.cos(),
+            circle.center.y + circle.radius * ang.sin(),
+        ]);
+    }
+    vec![vec![ensure_ccw(contour)]]
+}
+
+fn polygon_to_shapes(poly: &PolygonShape) -> ShapesF64 {
+    if poly.points.len() < 3 {
+        return Vec::new();
+    }
+    let contour: Vec<[f64; 2]> = poly.points.iter().map(|p| [p.x, p.y]).collect();
+    vec![vec![ensure_ccw(contour)]]
+}
+
+fn apply_polarity_batch(unified: ShapesF64, polarity: Polarity, batch: ShapesF64) -> ShapesF64 {
+    if batch.is_empty() {
+        return unified;
+    }
+    let empty: ShapesF64 = Vec::new();
+    match polarity {
+        Polarity::Dark => {
+            if unified.is_empty() {
+                batch.overlay_as::<i64>(&empty, OverlayRule::Union, FillRule::Positive)
+            } else {
+                unified.overlay_as::<i64>(&batch, OverlayRule::Union, FillRule::Positive)
+            }
+        }
+        Polarity::Clear => {
+            if unified.is_empty() {
+                unified
+            } else {
+                let unified_clear =
+                    batch.overlay_as::<i64>(&empty, OverlayRule::Union, FillRule::Positive);
+                unified.overlay_as::<i64>(&unified_clear, OverlayRule::Difference, FillRule::Positive)
+            }
+        }
+    }
+}
+
+/// ガーバー幾何データから統一銅箔領域（RS-274X 描画順の Dark 結合・Clear 除外）を構築する
 pub fn build_unified_copper_shapes(geometry: &Geometry, arc_resolution: f64) -> ShapesF64 {
+    if !geometry.draw_order.is_empty() {
+        let mut unified: ShapesF64 = Vec::new();
+        let mut batch_pol: Option<Polarity> = None;
+        let mut batch_shapes: ShapesF64 = Vec::new();
+
+        for &draw_ref in &geometry.draw_order {
+            let (pol, shapes) = match draw_ref {
+                DrawRef::Segment(idx) => match geometry.segments.get(idx) {
+                    Some(seg) => (seg.polarity, segment_to_shapes(seg)),
+                    None => continue,
+                },
+                DrawRef::Arc(idx) => match geometry.arcs.get(idx) {
+                    Some(arc) => (arc.polarity, arc_to_shapes(arc, arc_resolution)),
+                    None => continue,
+                },
+                DrawRef::Circle(idx) => match geometry.circles.get(idx) {
+                    Some(c) => (c.polarity, circle_to_shapes(c, arc_resolution)),
+                    None => continue,
+                },
+                DrawRef::Polygon(idx) => match geometry.polygons.get(idx) {
+                    Some(poly) => (poly.polarity, polygon_to_shapes(poly)),
+                    None => continue,
+                },
+            };
+
+            if shapes.is_empty() {
+                continue;
+            }
+            if batch_pol != Some(pol) {
+                if let Some(prev_pol) = batch_pol {
+                    unified = apply_polarity_batch(unified, prev_pol, std::mem::take(&mut batch_shapes));
+                }
+                batch_pol = Some(pol);
+            }
+            batch_shapes.extend(shapes);
+        }
+
+        if let Some(last_pol) = batch_pol {
+            unified = apply_polarity_batch(unified, last_pol, batch_shapes);
+        }
+        return unified;
+    }
+
+    // draw_order が未設定の直接構築データ向けフォールバック
     let mut dark_shapes: ShapesF64 = Vec::new();
     let mut clear_shapes: ShapesF64 = Vec::new();
 
-    // 線分を太さを持ったポリゴンにする
     for seg in &geometry.segments {
-        let w = if seg.width > 1e-4 { seg.width } else { 0.01 };
-        let path = [[seg.start.x, seg.start.y], [seg.end.x, seg.end.y]];
-        let style = StrokeStyle::new(w)
-            .start_cap(LineCap::Round(0.25))
-            .end_cap(LineCap::Round(0.25))
-            .line_join(LineJoin::Round(0.25));
-        let stroked = path.stroke_as::<i64>(style, false);
-        for mut shape in stroked {
-            if let Some(outer) = shape.first_mut() {
-                *outer = ensure_ccw(std::mem::take(outer));
-            }
-            match seg.polarity {
-                Polarity::Dark => dark_shapes.push(shape),
-                Polarity::Clear => clear_shapes.push(shape),
-            }
+        let shapes = segment_to_shapes(seg);
+        match seg.polarity {
+            Polarity::Dark => dark_shapes.extend(shapes),
+            Polarity::Clear => clear_shapes.extend(shapes),
         }
     }
-
-    // 円弧を太さを持ったポリゴンにする
     for arc in &geometry.arcs {
-        let pts = GerberParser::sample_arc_points(
-            arc.start,
-            arc.end,
-            arc.center,
-            arc.clockwise,
-            arc_resolution,
-        );
-        if pts.len() >= 2 {
-            let coords: Vec<[f64; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
-            let w = if arc.width > 1e-4 { arc.width } else { 0.01 };
-            let style = StrokeStyle::new(w)
-                .start_cap(LineCap::Round(0.25))
-                .end_cap(LineCap::Round(0.25))
-                .line_join(LineJoin::Round(0.25));
-            let stroked = coords.stroke_as::<i64>(style, false);
-            for mut shape in stroked {
-                if let Some(outer) = shape.first_mut() {
-                    *outer = ensure_ccw(std::mem::take(outer));
-                }
-                match arc.polarity {
-                    Polarity::Dark => dark_shapes.push(shape),
-                    Polarity::Clear => clear_shapes.push(shape),
-                }
-            }
+        let shapes = arc_to_shapes(arc, arc_resolution);
+        match arc.polarity {
+            Polarity::Dark => dark_shapes.extend(shapes),
+            Polarity::Clear => clear_shapes.extend(shapes),
         }
     }
-
-    // 円フラッシュを多角形化
     for circle in &geometry.circles {
-        if circle.radius <= 1e-5 {
-            continue;
-        }
-        let steps = ((2.0 * PI * circle.radius / arc_resolution).ceil() as usize).clamp(16, 64);
-        let mut contour = Vec::with_capacity(steps);
-        for i in 0..steps {
-            let ang = 2.0 * PI * (i as f64) / (steps as f64);
-            contour.push([
-                circle.center.x + circle.radius * ang.cos(),
-                circle.center.y + circle.radius * ang.sin(),
-            ]);
-        }
-        let shape = vec![ensure_ccw(contour)];
+        let shapes = circle_to_shapes(circle, arc_resolution);
         match circle.polarity {
-            Polarity::Dark => dark_shapes.push(shape),
-            Polarity::Clear => clear_shapes.push(shape),
+            Polarity::Dark => dark_shapes.extend(shapes),
+            Polarity::Clear => clear_shapes.extend(shapes),
         }
     }
-
-    // ポリゴン（ベタ塗り、矩形、マクロ）
     for poly in &geometry.polygons {
-        if poly.points.len() >= 3 {
-            let contour: Vec<[f64; 2]> = poly.points.iter().map(|p| [p.x, p.y]).collect();
-            let shape = vec![ensure_ccw(contour)];
-            match poly.polarity {
-                Polarity::Dark => dark_shapes.push(shape),
-                Polarity::Clear => clear_shapes.push(shape),
-            }
+        let shapes = polygon_to_shapes(poly);
+        match poly.polarity {
+            Polarity::Dark => dark_shapes.extend(shapes),
+            Polarity::Clear => clear_shapes.extend(shapes),
         }
     }
 
-    if dark_shapes.is_empty() {
-        return Vec::new();
-    }
-
-    // 全 Dark 図形を一括ユニオン
-    let empty: ShapesF64 = Vec::new();
-    let mut unified = dark_shapes.overlay_as::<i64>(&empty, OverlayRule::Union, FillRule::Positive);
-
-    // Clear 図形があれば Clear 同士をユニオンしてから差し引く
-    if !clear_shapes.is_empty() && !unified.is_empty() {
-        let unified_clear =
-            clear_shapes.overlay_as::<i64>(&empty, OverlayRule::Union, FillRule::Positive);
-        unified = unified.overlay_as::<i64>(
-            &unified_clear,
-            OverlayRule::Difference,
-            FillRule::Positive,
-        );
-    }
-
-    unified
+    let unified = apply_polarity_batch(Vec::new(), Polarity::Dark, dark_shapes);
+    apply_polarity_batch(unified, Polarity::Clear, clear_shapes)
 }
 
 fn shapes_to_closed_contours(shapes: ShapesF64, simplify_tolerance: f64) -> Vec<Vec<Point2>> {

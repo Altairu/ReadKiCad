@@ -14,8 +14,8 @@ enum Unit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ZeroMode {
-    Leading,  // LZ: 先頭ゼロを残す（末尾ゼロ省略がTZ、Leading残し=TZの場合と逆の用語混乱に注意）
-    Trailing, // TZ: 末尾ゼロ省略
+    Leading,  // LZ: 先頭ゼロを残す（末尾ゼロ省略）
+    Trailing, // TZ: 末尾ゼロを残す（先頭ゼロ省略）
 }
 
 pub struct ExcellonParser {
@@ -28,7 +28,11 @@ pub struct ExcellonParser {
     zero_mode: ZeroMode,
     fmt_int: usize,
     fmt_dec: usize,
+    has_explicit_format: bool,
     in_header: bool,
+    incremental: bool,
+    routing_mode: bool,
+    tool_down: bool,
 }
 
 impl ExcellonParser {
@@ -40,10 +44,14 @@ impl ExcellonParser {
             current_x: 0.0,
             current_y: 0.0,
             unit: Unit::Mm,
-            zero_mode: ZeroMode::Leading,
+            zero_mode: ZeroMode::Trailing,
             fmt_int: 3,
             fmt_dec: 3,
+            has_explicit_format: false,
             in_header: false,
+            incremental: false,
+            routing_mode: false,
+            tool_down: false,
         }
     }
 
@@ -80,8 +88,12 @@ impl ExcellonParser {
                 break;
             }
 
-            if line.starts_with("METRIC") {
+            if line.starts_with("METRIC") || line == "M71" {
                 self.unit = Unit::Mm;
+                if !self.has_explicit_format {
+                    self.fmt_int = 3;
+                    self.fmt_dec = 3;
+                }
                 if line.contains("TZ") {
                     self.zero_mode = ZeroMode::Trailing;
                 } else if line.contains("LZ") {
@@ -89,8 +101,12 @@ impl ExcellonParser {
                 }
                 continue;
             }
-            if line.starts_with("INCH") {
+            if line.starts_with("INCH") || line == "M72" {
                 self.unit = Unit::Inch;
+                if !self.has_explicit_format {
+                    self.fmt_int = 2;
+                    self.fmt_dec = 4;
+                }
                 if line.contains("TZ") {
                     self.zero_mode = ZeroMode::Trailing;
                 } else if line.contains("LZ") {
@@ -99,7 +115,28 @@ impl ExcellonParser {
                 continue;
             }
 
-            if line.starts_with("FMAT") || line == "G90" || line == "G05" || line == "ICI,OFF" {
+            if line == "G90" || line == "ICI,OFF" {
+                self.incremental = false;
+                continue;
+            }
+            if line == "G91" || line == "ICI,ON" {
+                self.incremental = true;
+                continue;
+            }
+            if line == "G05" {
+                self.routing_mode = false;
+                self.tool_down = false;
+                continue;
+            }
+            if line == "M15" {
+                self.tool_down = true;
+                continue;
+            }
+            if line == "M16" {
+                self.tool_down = false;
+                continue;
+            }
+            if line.starts_with("FMAT") {
                 continue;
             }
 
@@ -119,9 +156,27 @@ impl ExcellonParser {
                 continue;
             }
 
-            // 通常座標
+            // ルーティング位置決め (G00)
+            if let Some(rest) = line.strip_prefix("G00") {
+                self.routing_mode = true;
+                self.update_position_only(rest);
+                continue;
+            }
+
+            // ルーティング直線補間 (G01)
+            if let Some(rest) = line.strip_prefix("G01") {
+                self.routing_mode = true;
+                self.parse_route_segment(rest);
+                continue;
+            }
+
+            // 通常座標またはルーティング継続座標
             if line.starts_with('X') || line.starts_with('Y') {
-                self.parse_coordinate(line);
+                if self.routing_mode {
+                    self.parse_route_segment(line);
+                } else {
+                    self.parse_coordinate(line);
+                }
             }
         }
 
@@ -139,6 +194,7 @@ impl ExcellonParser {
                 ) {
                     self.fmt_int = i;
                     self.fmt_dec = d;
+                    self.has_explicit_format = true;
                 }
             }
         }
@@ -159,6 +215,9 @@ impl ExcellonParser {
                     dia *= 25.4;
                 }
                 self.tools.insert(tool_num, dia);
+                if !self.in_header && tool_num != 0 {
+                    self.current_tool = Some(tool_num);
+                }
             }
         }
     }
@@ -187,13 +246,49 @@ impl ExcellonParser {
         }
     }
 
+    fn resolve_axis(&self, raw_part: &str, axis: char, current: f64) -> f64 {
+        match Self::extract_axis(raw_part, axis) {
+            Some(s) => {
+                let v = self.convert_coord(&s);
+                if self.incremental {
+                    current + v
+                } else {
+                    v
+                }
+            }
+            None => current,
+        }
+    }
+
+    fn update_position_only(&mut self, line: &str) {
+        self.current_x = self.resolve_axis(line, 'X', self.current_x);
+        self.current_y = self.resolve_axis(line, 'Y', self.current_y);
+    }
+
+    fn parse_route_segment(&mut self, line: &str) {
+        let sx = self.current_x;
+        let sy = self.current_y;
+        let ex = self.resolve_axis(line, 'X', sx);
+        let ey = self.resolve_axis(line, 'Y', sy);
+        self.current_x = ex;
+        self.current_y = ey;
+
+        if self.tool_down {
+            if let Some(t) = self.current_tool {
+                if let Some(&dia) = self.tools.get(&t) {
+                    self.drill_data.slots.push(DrillSlot {
+                        start: Point2::new(sx, sy),
+                        end: Point2::new(ex, ey),
+                        diameter: dia,
+                    });
+                }
+            }
+        }
+    }
+
     fn parse_coordinate(&mut self, line: &str) {
-        if let Some(xs) = Self::extract_axis(line, 'X') {
-            self.current_x = self.convert_coord(&xs);
-        }
-        if let Some(ys) = Self::extract_axis(line, 'Y') {
-            self.current_y = self.convert_coord(&ys);
-        }
+        self.current_x = self.resolve_axis(line, 'X', self.current_x);
+        self.current_y = self.resolve_axis(line, 'Y', self.current_y);
 
         if let Some(t) = self.current_tool {
             if let Some(&dia) = self.tools.get(&t) {
@@ -206,19 +301,11 @@ impl ExcellonParser {
     }
 
     fn parse_slot(&mut self, start_part: &str, end_part: &str) {
-        let sx = Self::extract_axis(start_part, 'X')
-            .map(|s| self.convert_coord(&s))
-            .unwrap_or(self.current_x);
-        let sy = Self::extract_axis(start_part, 'Y')
-            .map(|s| self.convert_coord(&s))
-            .unwrap_or(self.current_y);
+        let sx = self.resolve_axis(start_part, 'X', self.current_x);
+        let sy = self.resolve_axis(start_part, 'Y', self.current_y);
 
-        let ex = Self::extract_axis(end_part, 'X')
-            .map(|s| self.convert_coord(&s))
-            .unwrap_or(sx);
-        let ey = Self::extract_axis(end_part, 'Y')
-            .map(|s| self.convert_coord(&s))
-            .unwrap_or(sy);
+        let ex = self.resolve_axis(end_part, 'X', sx);
+        let ey = self.resolve_axis(end_part, 'Y', sy);
 
         self.current_x = ex;
         self.current_y = ey;
@@ -247,8 +334,10 @@ impl ExcellonParser {
             };
             let total = self.fmt_int + self.fmt_dec;
             let padded = match self.zero_mode {
-                ZeroMode::Leading => format!("{:0>width$}", digits, width = total),
-                ZeroMode::Trailing => format!("{:0<width$}", digits, width = total),
+                // TZ (Trailing Zeroes kept): 先頭ゼロが省略されているため左側を 0 埋めする
+                ZeroMode::Trailing => format!("{:0>width$}", digits, width = total),
+                // LZ (Leading Zeroes kept): 末尾ゼロが省略されているため右側を 0 埋めする
+                ZeroMode::Leading => format!("{:0<width$}", digits, width = total),
             };
             let split_pos = padded.len().saturating_sub(self.fmt_dec);
             let int_part = &padded[..split_pos];

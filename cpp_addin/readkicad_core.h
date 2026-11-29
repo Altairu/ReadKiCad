@@ -26,6 +26,16 @@ extern "C" {
 #define RK_GAP_LEFT_RIGHT 2
 #define RK_GAP_FOUR_SIDES 3
 
+#define RK_FILE_AUTO      0
+#define RK_FILE_COPPER    1
+#define RK_FILE_EDGE      2
+#define RK_FILE_DRILL     3
+
+typedef struct RkInputFile {
+    const char* path_utf8;
+    int32_t kind;
+} RkInputFile;
+
 typedef struct RkOptions {
     int32_t mirror_axis;
     int32_t isolation_enabled;
@@ -101,11 +111,31 @@ int32_t rk_load_files(
     size_t err_buf_len
 );
 
+int32_t rk_load_inputs(
+    const RkInputFile* inputs,
+    size_t input_count,
+    const RkOptions* options,
+    RkDocument* out_doc,
+    char* err_buf,
+    size_t err_buf_len
+);
+
 void rk_free_document(RkDocument* doc);
 
 int32_t rk_export_nci_files(
     const char* output_dir_utf8,
     const char* ncl_name_utf8,
+    const char* const* layers_utf8,
+    size_t layer_count,
+    const RkCuttingParams* params,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+int32_t rk_export_nci_files_ex(
+    const char* output_dir_utf8,
+    const char* ncl_name_utf8,
+    const char* file_prefix_utf8,
     const char* const* layers_utf8,
     size_t layer_count,
     const RkCuttingParams* params,

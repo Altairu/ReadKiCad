@@ -210,21 +210,87 @@ LayerComment        =        1\r\n",
     )
 }
 
-pub fn render_layers_ncl(layers: &[String], params: &RkCuttingParams) -> String {
+fn sanitize_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut s: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    while s.ends_with('_') || s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
+    s
+}
+
+fn parse_diameter_suffix(layer: &str, prefix: &str) -> f64 {
+    layer
+        .strip_prefix(prefix)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(f64::INFINITY)
+}
+
+fn layer_sort_key(layer: &str) -> (u8, f64) {
+    if layer == "Edge_Cuts" {
+        (3, 0.0)
+    } else if layer.starts_with("Slot_") {
+        (2, parse_diameter_suffix(layer, "Slot_D"))
+    } else if layer.starts_with("Drill_") {
+        (1, parse_diameter_suffix(layer, "Drill_D"))
+    } else {
+        (0, 0.0)
+    }
+}
+
+/// レイヤ一覧を重複除去し、基板切削順（銅箔 -> ドリル -> 長穴 -> 外形）へ並べ替える
+pub fn sort_and_dedup_layers(layers: &[String]) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::with_capacity(layers.len());
+    for l in layers {
+        if !l.is_empty() && !unique.contains(l) {
+            unique.push(l.clone());
+        }
+    }
+    unique.sort_by(|a, b| {
+        let (ka, da) = layer_sort_key(a);
+        let (kb, db) = layer_sort_key(b);
+        ka.cmp(&kb)
+            .then_with(|| da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    unique
+}
+
+pub fn render_layers_ncl_with_prefix(
+    layers: &[String],
+    params: &RkCuttingParams,
+    file_prefix: &str,
+) -> String {
     let default_layers = [
         "B_Cu_Iso",
         "B_Cu",
         "F_Cu_Iso",
         "F_Cu",
-        "Edge_Cuts",
         "Drill_D0.80",
         "Drill_D1.00",
         "Slot_D1.00",
+        "Edge_Cuts",
     ];
     let target_layers: Vec<String> = if layers.is_empty() {
         default_layers.iter().map(|s| (*s).to_string()).collect()
     } else {
-        layers.to_vec()
+        sort_and_dedup_layers(layers)
+    };
+
+    let clean_prefix = sanitize_prefix(file_prefix);
+    let base_prefix = if clean_prefix.is_empty() {
+        "pcb".to_string()
+    } else {
+        clean_prefix.clone()
     };
 
     let mut out = String::from(
@@ -236,25 +302,79 @@ pub fn render_layers_ncl(layers: &[String], params: &RkCuttingParams) -> String 
     for (idx, layer) in target_layers.iter().enumerate() {
         let (nci_file, forced_z, drill_z_flag) =
             if layer == "Edge_Cuts" || layer.starts_with("Slot_") {
-                (".\\pcb_edge.nci", params.edge_deep_final, 0)
+                (format!(".\\{}_edge.nci", base_prefix), params.edge_deep_final, 0)
             } else if layer.starts_with("Drill_") {
-                (".\\pcb_drill.nci", params.drill_z, 1)
+                (format!(".\\{}_drill.nci", base_prefix), params.drill_z, 1)
             } else {
-                (".\\pcb_copper.nci", params.copper_zcut, 0)
+                (format!(".\\{}_copper.nci", base_prefix), params.copper_zcut, 0)
             };
 
+        let ncd_name = if clean_prefix.is_empty() {
+            format!(".\\{}.ncd", layer)
+        } else {
+            format!(".\\{}_{}.ncd", clean_prefix, layer)
+        };
+
         out.push_str(&format!(
-            "{}, 1, {}, {:.3}, {}, 1, .\\{}.ncd, {}, , \r\n",
+            "{}, 1, {}, {:.3}, {}, 1, {}, {}, , \r\n",
             layer,
             nci_file,
             forced_z,
             drill_z_flag,
-            layer,
+            ncd_name,
             idx + 1
         ));
     }
 
     out
+}
+
+pub fn render_layers_ncl(layers: &[String], params: &RkCuttingParams) -> String {
+    render_layers_ncl_with_prefix(layers, params, "")
+}
+
+pub fn export_nci_and_ncl_with_prefix(
+    output_dir: &Path,
+    ncl_filename: &str,
+    layers: &[String],
+    params: &RkCuttingParams,
+    file_prefix: &str,
+) -> Result<(), String> {
+    if !output_dir.exists() {
+        fs::create_dir_all(output_dir)
+            .map_err(|e| format!("出力フォルダの作成に失敗しました: {}", e))?;
+    }
+
+    let clean_prefix = sanitize_prefix(file_prefix);
+    let base_prefix = if clean_prefix.is_empty() {
+        "pcb".to_string()
+    } else {
+        clean_prefix.clone()
+    };
+
+    let ncl_name = if ncl_filename.trim().is_empty() {
+        format!("{}_layers.ncl", base_prefix)
+    } else {
+        ncl_filename.trim().to_string()
+    };
+
+    let copper_name = format!("{}_copper.nci", base_prefix);
+    let edge_name = format!("{}_edge.nci", base_prefix);
+    let drill_name = format!("{}_drill.nci", base_prefix);
+
+    fs::write(output_dir.join(&copper_name), render_copper_nci(params))
+        .map_err(|e| format!("{} の書き出しに失敗しました: {}", copper_name, e))?;
+    fs::write(output_dir.join(&edge_name), render_edge_nci(params))
+        .map_err(|e| format!("{} の書き出しに失敗しました: {}", edge_name, e))?;
+    fs::write(output_dir.join(&drill_name), render_drill_nci(params))
+        .map_err(|e| format!("{} の書き出しに失敗しました: {}", drill_name, e))?;
+    fs::write(
+        output_dir.join(&ncl_name),
+        render_layers_ncl_with_prefix(layers, params, &clean_prefix),
+    )
+    .map_err(|e| format!("{} の書き出しに失敗しました: {}", ncl_name, e))?;
+
+    Ok(())
 }
 
 pub fn export_nci_and_ncl(
@@ -263,25 +383,5 @@ pub fn export_nci_and_ncl(
     layers: &[String],
     params: &RkCuttingParams,
 ) -> Result<(), String> {
-    if !output_dir.exists() {
-        fs::create_dir_all(output_dir)
-            .map_err(|e| format!("出力フォルダの作成に失敗しました: {}", e))?;
-    }
-
-    let ncl_name = if ncl_filename.trim().is_empty() {
-        "pcb_layers.ncl"
-    } else {
-        ncl_filename.trim()
-    };
-
-    fs::write(output_dir.join("pcb_copper.nci"), render_copper_nci(params))
-        .map_err(|e| format!("pcb_copper.nci の書き出しに失敗しました: {}", e))?;
-    fs::write(output_dir.join("pcb_edge.nci"), render_edge_nci(params))
-        .map_err(|e| format!("pcb_edge.nci の書き出しに失敗しました: {}", e))?;
-    fs::write(output_dir.join("pcb_drill.nci"), render_drill_nci(params))
-        .map_err(|e| format!("pcb_drill.nci の書き出しに失敗しました: {}", e))?;
-    fs::write(output_dir.join(ncl_name), render_layers_ncl(layers, params))
-        .map_err(|e| format!("{} の書き出しに失敗しました: {}", ncl_name, e))?;
-
-    Ok(())
+    export_nci_and_ncl_with_prefix(output_dir, ncl_filename, layers, params, "")
 }

@@ -31,19 +31,23 @@ enum Unit {
 enum Aperture {
     Circle {
         diameter: f64,
+        hole_diameter: f64,
     },
     Rectangle {
         width: f64,
         height: f64,
+        hole_diameter: f64,
     },
     Obround {
         width: f64,
         height: f64,
+        hole_diameter: f64,
     },
     Polygon {
         outer_diameter: f64,
         vertices: usize,
         rotation_deg: f64,
+        hole_diameter: f64,
     },
     Macro {
         primitives: Vec<MacroPrimitive>,
@@ -54,9 +58,9 @@ impl Aperture {
     /// 線幅として使用する場合の代表太さ（mm換算済み）
     fn stroke_width(&self) -> f64 {
         match self {
-            Aperture::Circle { diameter } => *diameter,
-            Aperture::Rectangle { width, height } => width.max(*height),
-            Aperture::Obround { width, height } => width.min(*height),
+            Aperture::Circle { diameter, .. } => *diameter,
+            Aperture::Rectangle { width, height, .. } => width.max(*height),
+            Aperture::Obround { width, height, .. } => width.min(*height),
             Aperture::Polygon { outer_diameter, .. } => *outer_diameter,
             Aperture::Macro { .. } => 0.1,
         }
@@ -101,8 +105,10 @@ enum MacroPrimitive {
 
 pub struct GerberParser {
     geometry: Geometry,
-    fmt_int: usize,
-    fmt_dec: usize,
+    fmt_x_int: usize,
+    fmt_x_dec: usize,
+    fmt_y_int: usize,
+    fmt_y_dec: usize,
     zero_suppression: ZeroSuppression,
     notation: Notation,
     unit: Unit,
@@ -126,8 +132,10 @@ impl GerberParser {
     pub fn new() -> Self {
         Self {
             geometry: Geometry::new(),
-            fmt_int: 4,
-            fmt_dec: 6,
+            fmt_x_int: 4,
+            fmt_x_dec: 6,
+            fmt_y_int: 4,
+            fmt_y_dec: 6,
             zero_suppression: ZeroSuppression::Leading,
             notation: Notation::Absolute,
             unit: Unit::Mm,
@@ -169,8 +177,9 @@ impl GerberParser {
         }
 
         if self.region_mode && self.region_points.len() >= 3 {
-            self.geometry.polygons.push(PolygonShape {
-                points: std::mem::take(&mut self.region_points),
+            let pts = std::mem::take(&mut self.region_points);
+            self.geometry.push_polygon(PolygonShape {
+                points: pts,
                 polarity: self.polarity,
             });
             self.region_mode = false;
@@ -274,8 +283,23 @@ impl GerberParser {
             if digits.len() >= 2 {
                 if let (Ok(i), Ok(d)) = (digits[0..1].parse::<usize>(), digits[1..2].parse::<usize>())
                 {
-                    self.fmt_int = i;
-                    self.fmt_dec = d;
+                    self.fmt_x_int = i;
+                    self.fmt_x_dec = d;
+                    self.fmt_y_int = i;
+                    self.fmt_y_dec = d;
+                }
+            }
+        }
+        if let Some(ypos) = stmt.find('Y') {
+            let digits: String = stmt[ypos + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.len() >= 2 {
+                if let (Ok(i), Ok(d)) = (digits[0..1].parse::<usize>(), digits[1..2].parse::<usize>())
+                {
+                    self.fmt_y_int = i;
+                    self.fmt_y_dec = d;
                 }
             }
         }
@@ -327,32 +351,42 @@ impl GerberParser {
         let aperture = match name {
             "C" => {
                 let d = params.first().copied().unwrap_or(0.0) * scale;
-                Aperture::Circle { diameter: d }
+                let hole = params.get(1).copied().unwrap_or(0.0) * scale;
+                Aperture::Circle {
+                    diameter: d,
+                    hole_diameter: hole,
+                }
             }
             "R" => {
                 let w = params.first().copied().unwrap_or(0.0) * scale;
                 let h = params.get(1).copied().unwrap_or(w / scale) * scale;
+                let hole = params.get(2).copied().unwrap_or(0.0) * scale;
                 Aperture::Rectangle {
                     width: w,
                     height: h,
+                    hole_diameter: hole,
                 }
             }
             "O" => {
                 let w = params.first().copied().unwrap_or(0.0) * scale;
                 let h = params.get(1).copied().unwrap_or(w / scale) * scale;
+                let hole = params.get(2).copied().unwrap_or(0.0) * scale;
                 Aperture::Obround {
                     width: w,
                     height: h,
+                    hole_diameter: hole,
                 }
             }
             "P" => {
                 let od = params.first().copied().unwrap_or(0.0) * scale;
                 let v = params.get(1).copied().unwrap_or(4.0).round().max(3.0) as usize;
                 let rot = params.get(2).copied().unwrap_or(0.0);
+                let hole = params.get(3).copied().unwrap_or(0.0) * scale;
                 Aperture::Polygon {
                     outer_diameter: od,
                     vertices: v,
                     rotation_deg: rot,
+                    hole_diameter: hole,
                 }
             }
             macro_name => {
@@ -361,7 +395,10 @@ impl GerberParser {
                     Aperture::Macro { primitives }
                 } else {
                     let d = params.first().copied().unwrap_or(0.1) * scale;
-                    Aperture::Circle { diameter: d }
+                    Aperture::Circle {
+                        diameter: d,
+                        hole_diameter: 0.0,
+                    }
                 }
             }
         };
@@ -500,7 +537,11 @@ impl GerberParser {
                 }
                 let idx = num_str.parse::<usize>().unwrap_or(0);
                 let val = vars.get(&idx).copied().unwrap_or(0.0);
-                resolved.push_str(&format!("{:.8}", val));
+                if val < 0.0 {
+                    resolved.push_str(&format!("({:.8})", val));
+                } else {
+                    resolved.push_str(&format!("{:.8}", val));
+                }
             } else if chars[i] == 'x' || chars[i] == 'X' {
                 resolved.push('*');
                 i += 1;
@@ -557,23 +598,53 @@ impl GerberParser {
                 _ => {}
             }
         }
+        // 先頭の単項符号処理（例: -0.5, +1.0）
+        if s.starts_with('-') {
+            return -Self::eval_arithmetic(&s[1..]);
+        }
+        if s.starts_with('+') {
+            return Self::eval_arithmetic(&s[1..]);
+        }
         if s.starts_with('(') && s.ends_with(')') {
-            return Self::eval_arithmetic(&s[1..s.len() - 1]);
+            // 先頭の '(' が末尾の ')' と対応している場合のみ外側括弧を外す
+            let bytes = s.as_bytes();
+            let mut d = 0i32;
+            let mut encloses_all = true;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'(' {
+                    d += 1;
+                } else if b == b')' {
+                    d -= 1;
+                    if d == 0 && i < bytes.len() - 1 {
+                        encloses_all = false;
+                        break;
+                    }
+                }
+            }
+            if encloses_all && d == 0 {
+                return Self::eval_arithmetic(&s[1..s.len() - 1]);
+            }
         }
         0.0
     }
 
     fn parse_command(&mut self, cmd: &str) {
         let cmd = cmd.trim_end_matches('*').trim();
-        if cmd.is_empty() || cmd.starts_with("G04") || cmd.starts_with("G4") {
+        if cmd.is_empty()
+            || cmd.starts_with("G04")
+            || (cmd.starts_with("G4") && !cmd.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit()))
+        {
             return;
         }
 
         let mut rest = cmd;
 
-        // Gコードの抽出（1行に G01X... のように連結されることがある）
-        if rest.starts_with('G') {
+        // Gコードの抽出（1行に G01G75X... のように複数連結されることがある）
+        while rest.starts_with('G') {
             let digits: String = rest[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                break;
+            }
             if let Ok(g) = digits.parse::<i32>() {
                 match g {
                     1 => self.interp_mode = 1,
@@ -585,8 +656,9 @@ impl GerberParser {
                     }
                     37 => {
                         if self.region_mode && self.region_points.len() >= 3 {
-                            self.geometry.polygons.push(PolygonShape {
-                                points: std::mem::take(&mut self.region_points),
+                            let pts = std::mem::take(&mut self.region_points);
+                            self.geometry.push_polygon(PolygonShape {
+                                points: pts,
                                 polarity: self.polarity,
                             });
                         }
@@ -601,8 +673,8 @@ impl GerberParser {
                     91 => self.notation = Notation::Incremental,
                     _ => {}
                 }
-                rest = &rest[1 + digits.len()..];
             }
+            rest = &rest[1 + digits.len()..];
         }
 
         // アパーチャ選択のみのコマンド (D10*, G54D10*)
@@ -611,13 +683,13 @@ impl GerberParser {
         }
 
         // 座標・I/J・Dコードの抽出
-        let x_val = Self::extract_coord(rest, 'X').map(|s| self.convert_coord(&s));
-        let y_val = Self::extract_coord(rest, 'Y').map(|s| self.convert_coord(&s));
+        let x_val = Self::extract_coord(rest, 'X').map(|s| self.convert_coord_axis(&s, false));
+        let y_val = Self::extract_coord(rest, 'Y').map(|s| self.convert_coord_axis(&s, true));
         let i_val = Self::extract_coord(rest, 'I')
-            .map(|s| self.convert_coord(&s))
+            .map(|s| self.convert_coord_axis(&s, false))
             .unwrap_or(0.0);
         let j_val = Self::extract_coord(rest, 'J')
-            .map(|s| self.convert_coord(&s))
+            .map(|s| self.convert_coord_axis(&s, true))
             .unwrap_or(0.0);
 
         let d_code = Self::extract_d_code(rest);
@@ -658,8 +730,9 @@ impl GerberParser {
                 2 => {
                     // 既存のリージョンが閉じていれば確定して新しいサブリージョン開始
                     if self.region_points.len() >= 3 {
-                        self.geometry.polygons.push(PolygonShape {
-                            points: std::mem::take(&mut self.region_points),
+                        let pts = std::mem::take(&mut self.region_points);
+                        self.geometry.push_polygon(PolygonShape {
+                            points: pts,
                             polarity: self.polarity,
                         });
                     } else {
@@ -677,12 +750,13 @@ impl GerberParser {
                         // リージョン内の円弧を線形補間して追加
                         let center = self.compute_arc_center(self.x, self.y, new_x, new_y, i_val, j_val);
                         let cw = self.interp_mode == 2;
-                        let pts = Self::sample_arc_points(
+                        let pts = Self::sample_arc_points_with_mode(
                             Point2::new(self.x, self.y),
                             Point2::new(new_x, new_y),
                             center,
                             cw,
                             0.05,
+                            self.multi_quadrant,
                         );
                         self.region_points.extend(pts.into_iter().skip(1));
                     }
@@ -698,7 +772,7 @@ impl GerberParser {
                         .map(|a| a.stroke_width())
                         .unwrap_or(0.1);
                     if self.interp_mode == 1 {
-                        self.geometry.segments.push(Segment {
+                        self.geometry.push_segment(Segment {
                             start: Point2::new(self.x, self.y),
                             end: Point2::new(new_x, new_y),
                             width,
@@ -706,7 +780,7 @@ impl GerberParser {
                         });
                     } else {
                         let center = self.compute_arc_center(self.x, self.y, new_x, new_y, i_val, j_val);
-                        self.geometry.arcs.push(ArcSegment {
+                        self.geometry.push_arc(ArcSegment {
                             start: Point2::new(self.x, self.y),
                             end: Point2::new(new_x, new_y),
                             center,
@@ -739,7 +813,8 @@ impl GerberParser {
         if self.multi_quadrant {
             Point2::new(sx + i_val, sy + j_val)
         } else {
-            // シングルクアドラント: I, J の符号候補4つから始点・終点の半径一致が最も良いものを選択
+            // シングルクアドラント: 回転方向に応じた掃引角 <= 90度 条件と半径一致誤差で中心候補を選ぶ
+            let clockwise = self.interp_mode == 2;
             let candidates = [
                 (sx + i_val.abs(), sy + j_val.abs()),
                 (sx - i_val.abs(), sy + j_val.abs()),
@@ -747,13 +822,24 @@ impl GerberParser {
                 (sx - i_val.abs(), sy - j_val.abs()),
             ];
             let mut best = candidates[0];
-            let mut best_err = f64::INFINITY;
+            let mut best_score = f64::INFINITY;
             for (cx, cy) in candidates {
                 let r1 = ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt();
                 let r2 = ((ex - cx).powi(2) + (ey - cy).powi(2)).sqrt();
-                let err = (r1 - r2).abs();
-                if err < best_err {
-                    best_err = err;
+                let r_err = (r1 - r2).abs();
+                let sa = (sy - cy).atan2(sx - cx);
+                let ea = (ey - cy).atan2(ex - cx);
+                let mut sweep = if clockwise { sa - ea } else { ea - sa };
+                while sweep < -1e-9 {
+                    sweep += 2.0 * PI;
+                }
+                while sweep >= 2.0 * PI {
+                    sweep -= 2.0 * PI;
+                }
+                let quad_penalty = if sweep <= PI * 0.5 + 1e-3 { 0.0 } else { 1000.0 };
+                let score = quad_penalty + r_err;
+                if score < best_score {
+                    best_score = score;
                     best = (cx, cy);
                 }
             }
@@ -768,9 +854,23 @@ impl GerberParser {
         clockwise: bool,
         resolution: f64,
     ) -> Vec<Point2> {
+        Self::sample_arc_points_with_mode(start, end, center, clockwise, resolution, true)
+    }
+
+    pub fn sample_arc_points_with_mode(
+        start: Point2,
+        end: Point2,
+        center: Point2,
+        clockwise: bool,
+        resolution: f64,
+        allow_full_circle: bool,
+    ) -> Vec<Point2> {
         let radius = center.distance_to(&start);
         if radius < 1e-6 {
             return vec![start, end];
+        }
+        if !allow_full_circle && start.distance_to(&end) < 1e-5 {
+            return vec![start];
         }
         let start_angle = (start.y - center.y).atan2(start.x - center.x);
         let end_angle = (end.y - center.y).atan2(end.x - center.x);
@@ -790,7 +890,7 @@ impl GerberParser {
         };
 
         // 始点と終点がほぼ同じなら全円
-        if start.distance_to(&end) < 1e-5 {
+        if allow_full_circle && start.distance_to(&end) < 1e-5 {
             sweep = if clockwise { -2.0 * PI } else { 2.0 * PI };
         }
 
@@ -815,20 +915,29 @@ impl GerberParser {
         };
         let pol = self.polarity;
 
+        let mut hole_dia = 0.0;
         match ap {
-            Aperture::Circle { diameter } => {
+            Aperture::Circle {
+                diameter,
+                hole_diameter,
+            } => {
                 if diameter > 0.0 {
-                    self.geometry.circles.push(CircleShape {
+                    self.geometry.push_circle(CircleShape {
                         center: pos,
                         radius: diameter * 0.5,
                         polarity: pol,
                     });
+                    hole_dia = hole_diameter;
                 }
             }
-            Aperture::Rectangle { width, height } => {
+            Aperture::Rectangle {
+                width,
+                height,
+                hole_diameter,
+            } => {
                 let hw = width * 0.5;
                 let hh = height * 0.5;
-                self.geometry.polygons.push(PolygonShape {
+                self.geometry.push_polygon(PolygonShape {
                     points: vec![
                         Point2::new(pos.x - hw, pos.y - hh),
                         Point2::new(pos.x + hw, pos.y - hh),
@@ -837,24 +946,32 @@ impl GerberParser {
                     ],
                     polarity: pol,
                 });
+                hole_dia = hole_diameter;
             }
-            Aperture::Obround { width, height } => {
+            Aperture::Obround {
+                width,
+                height,
+                hole_diameter,
+            } => {
                 let pts = Self::make_obround_points(pos, width, height);
-                self.geometry.polygons.push(PolygonShape {
+                self.geometry.push_polygon(PolygonShape {
                     points: pts,
                     polarity: pol,
                 });
+                hole_dia = hole_diameter;
             }
             Aperture::Polygon {
                 outer_diameter,
                 vertices,
                 rotation_deg,
+                hole_diameter,
             } => {
                 let pts = Self::make_regular_polygon(pos, outer_diameter * 0.5, vertices, rotation_deg);
-                self.geometry.polygons.push(PolygonShape {
+                self.geometry.push_polygon(PolygonShape {
                     points: pts,
                     polarity: pol,
                 });
+                hole_dia = hole_diameter;
             }
             Aperture::Macro { primitives } => {
                 for prim in primitives {
@@ -872,7 +989,7 @@ impl GerberParser {
                             ..
                         } => {
                             let c = Self::rotate_point(center, rotation_deg);
-                            self.geometry.circles.push(CircleShape {
+                            self.geometry.push_circle(CircleShape {
                                 center: Point2::new(pos.x + c.x, pos.y + c.y),
                                 radius: diameter * 0.5,
                                 polarity: effective_pol,
@@ -890,7 +1007,7 @@ impl GerberParser {
                                     Point2::new(pos.x + rp.x, pos.y + rp.y)
                                 })
                                 .collect();
-                            self.geometry.polygons.push(PolygonShape {
+                            self.geometry.push_polygon(PolygonShape {
                                 points: pts,
                                 polarity: effective_pol,
                             });
@@ -909,7 +1026,7 @@ impl GerberParser {
                                 vertices,
                                 rotation_deg,
                             );
-                            self.geometry.polygons.push(PolygonShape {
+                            self.geometry.push_polygon(PolygonShape {
                                 points: pts,
                                 polarity: effective_pol,
                             });
@@ -923,7 +1040,7 @@ impl GerberParser {
                         } => {
                             let s = Self::rotate_point(start, rotation_deg);
                             let e = Self::rotate_point(end, rotation_deg);
-                            self.geometry.segments.push(Segment {
+                            self.geometry.push_segment(Segment {
                                 start: Point2::new(pos.x + s.x, pos.y + s.y),
                                 end: Point2::new(pos.x + e.x, pos.y + e.y),
                                 width,
@@ -952,7 +1069,7 @@ impl GerberParser {
                                     Point2::new(pos.x + rp.x, pos.y + rp.y)
                                 })
                                 .collect();
-                            self.geometry.polygons.push(PolygonShape {
+                            self.geometry.push_polygon(PolygonShape {
                                 points: pts,
                                 polarity: effective_pol,
                             });
@@ -960,6 +1077,14 @@ impl GerberParser {
                     }
                 }
             }
+        }
+
+        if pol == Polarity::Dark && hole_dia > 1e-6 {
+            self.geometry.push_circle(CircleShape {
+                center: pos,
+                radius: hole_dia * 0.5,
+                polarity: Polarity::Clear,
+            });
         }
     }
 
@@ -1048,7 +1173,7 @@ impl GerberParser {
         }
     }
 
-    fn convert_coord(&self, raw: &str) -> f64 {
+    fn convert_coord_axis(&self, raw: &str, is_y: bool) -> f64 {
         let (sign, digits) = if let Some(rest) = raw.strip_prefix('-') {
             (-1.0, rest)
         } else if let Some(rest) = raw.strip_prefix('+') {
@@ -1057,7 +1182,12 @@ impl GerberParser {
             (1.0, raw)
         };
 
-        let total = self.fmt_int + self.fmt_dec;
+        let (fmt_int, fmt_dec) = if is_y {
+            (self.fmt_y_int, self.fmt_y_dec)
+        } else {
+            (self.fmt_x_int, self.fmt_x_dec)
+        };
+        let total = fmt_int + fmt_dec;
         let padded = match self.zero_suppression {
             ZeroSuppression::Leading => {
                 if digits.len() < total {
@@ -1075,7 +1205,7 @@ impl GerberParser {
             }
         };
 
-        let split_pos = padded.len().saturating_sub(self.fmt_dec);
+        let split_pos = padded.len().saturating_sub(fmt_dec);
         let int_part = &padded[..split_pos];
         let dec_part = &padded[split_pos..];
         let num_str = format!("{}.{}", if int_part.is_empty() { "0" } else { int_part }, dec_part);

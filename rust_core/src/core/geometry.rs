@@ -142,6 +142,15 @@ impl Bounds {
     }
 }
 
+/// 描画順序を保持するためのプリミティブ参照
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawRef {
+    Segment(usize),
+    Arc(usize),
+    Circle(usize),
+    Polygon(usize),
+}
+
 /// ガーバー幾何データの集合
 #[derive(Debug, Clone, Default)]
 pub struct Geometry {
@@ -149,11 +158,36 @@ pub struct Geometry {
     pub arcs: Vec<ArcSegment>,
     pub circles: Vec<CircleShape>,
     pub polygons: Vec<PolygonShape>,
+    pub draw_order: Vec<DrawRef>,
 }
 
 impl Geometry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn push_segment(&mut self, seg: Segment) {
+        let idx = self.segments.len();
+        self.segments.push(seg);
+        self.draw_order.push(DrawRef::Segment(idx));
+    }
+
+    pub fn push_arc(&mut self, arc: ArcSegment) {
+        let idx = self.arcs.len();
+        self.arcs.push(arc);
+        self.draw_order.push(DrawRef::Arc(idx));
+    }
+
+    pub fn push_circle(&mut self, circle: CircleShape) {
+        let idx = self.circles.len();
+        self.circles.push(circle);
+        self.draw_order.push(DrawRef::Circle(idx));
+    }
+
+    pub fn push_polygon(&mut self, poly: PolygonShape) {
+        let idx = self.polygons.len();
+        self.polygons.push(poly);
+        self.draw_order.push(DrawRef::Polygon(idx));
     }
 
     #[allow(dead_code)]

@@ -158,21 +158,25 @@ impl GerberParser {
             .map_err(|e| format!("ファイルの読み込みに失敗しました: {}", e))?;
         let content = String::from_utf8_lossy(&bytes);
         let mut parser = Self::new();
-        Ok(parser.parse(&content))
+        parser.parse_checked(&content)
     }
 
     pub fn parse(&mut self, content: &str) -> Geometry {
-        let commands = Self::split_commands(content);
+        self.parse_checked(content).unwrap_or_default()
+    }
 
-        for cmd in commands {
+    pub fn parse_checked(&mut self, content: &str) -> Result<Geometry, String> {
+        let commands = Self::split_commands_with_lines(content);
+
+        for (line_no, cmd) in commands {
             let trimmed = cmd.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if trimmed.starts_with('%') && trimmed.ends_with('%') && trimmed.len() >= 2 {
-                self.parse_extended_block(&trimmed[1..trimmed.len() - 1]);
+                self.parse_extended_block(&trimmed[1..trimmed.len() - 1], line_no)?;
             } else {
-                self.parse_command(trimmed);
+                self.parse_command(trimmed, line_no)?;
             }
         }
 
@@ -185,39 +189,51 @@ impl GerberParser {
             self.region_mode = false;
         }
 
-        std::mem::take(&mut self.geometry)
+        Ok(std::mem::take(&mut self.geometry))
     }
 
-    fn split_commands(content: &str) -> Vec<String> {
+    fn split_commands_with_lines(content: &str) -> Vec<(usize, String)> {
         let mut commands = Vec::new();
         let mut buffer = String::new();
         let mut in_extended = false;
+        let mut current_line = 1usize;
+        let mut cmd_start_line = 1usize;
 
         for ch in content.chars() {
+            if ch == '\n' {
+                current_line += 1;
+            }
             if ch == '%' {
                 if in_extended {
                     buffer.push(ch);
-                    commands.push(std::mem::take(&mut buffer));
+                    commands.push((cmd_start_line, std::mem::take(&mut buffer)));
                     in_extended = false;
                 } else {
                     if !buffer.trim().is_empty() {
-                        commands.push(std::mem::take(&mut buffer));
+                        commands.push((cmd_start_line, std::mem::take(&mut buffer)));
                     } else {
                         buffer.clear();
                     }
+                    cmd_start_line = current_line;
                     buffer.push(ch);
                     in_extended = true;
                 }
             } else if ch == '*' && !in_extended {
+                if buffer.trim().is_empty() {
+                    cmd_start_line = current_line;
+                }
                 buffer.push(ch);
-                commands.push(std::mem::take(&mut buffer));
+                commands.push((cmd_start_line, std::mem::take(&mut buffer)));
             } else if ch != '\r' && ch != '\n' || in_extended {
+                if buffer.trim().is_empty() && !ch.is_whitespace() {
+                    cmd_start_line = current_line;
+                }
                 buffer.push(ch);
             }
         }
 
         if !buffer.trim().is_empty() {
-            commands.push(buffer);
+            commands.push((cmd_start_line, buffer));
         }
         commands
     }
@@ -229,7 +245,7 @@ impl GerberParser {
         }
     }
 
-    fn parse_extended_block(&mut self, block: &str) {
+    fn parse_extended_block(&mut self, block: &str, line_no: usize) -> Result<(), String> {
         // アパーチャマクロ (%AMname*...%) はブロック全体で1つの定義になる
         let trimmed = block.trim();
         if let Some(rest) = trimmed.strip_prefix("AM") {
@@ -241,7 +257,7 @@ impl GerberParser {
             if let Some((name, body)) = parts.split_first() {
                 self.macros.insert(name.clone(), body.to_vec());
             }
-            return;
+            return Ok(());
         }
 
         for stmt in block.split('*') {
@@ -256,10 +272,11 @@ impl GerberParser {
             } else if s.starts_with("LP") {
                 self.parse_lp(s);
             } else if s.starts_with("ADD") {
-                self.parse_add(s);
+                self.parse_add(s, line_no)?;
             }
             // TF, TA, TD, AS などは無視して問題ない
         }
+        Ok(())
     }
 
     fn parse_fs(&mut self, stmt: &str) {
@@ -321,20 +338,19 @@ impl GerberParser {
         }
     }
 
-    fn parse_add(&mut self, stmt: &str) {
+    fn parse_add(&mut self, stmt: &str, line_no: usize) -> Result<(), String> {
         // ADD<D-code><Type>,<params...>
         let rest = match stmt.strip_prefix("ADD") {
             Some(r) => r,
-            None => return,
+            None => return Ok(()),
         };
         let num_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
         if num_len == 0 {
-            return;
+            return Err(format!("Gerber {} 行目: アパーチャ番号が不正です: {}", line_no, stmt));
         }
-        let code: i32 = match rest[..num_len].parse() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
+        let code: i32 = rest[..num_len]
+            .parse()
+            .map_err(|_| format!("Gerber {} 行目: アパーチャ番号が不正です: {}", line_no, stmt))?;
         let tail = &rest[num_len..];
         let (name, params_str) = match tail.find(',') {
             Some(idx) => (&tail[..idx], &tail[idx + 1..]),
@@ -342,11 +358,22 @@ impl GerberParser {
         };
 
         let scale = self.unit_scale();
-        let params: Vec<f64> = params_str
-            .split('X')
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f64>().ok())
-            .collect();
+        let mut params = Vec::new();
+        for tok in params_str.split('X').filter(|s| !s.is_empty()) {
+            let v = tok.parse::<f64>().map_err(|_| {
+                format!(
+                    "Gerber {} 行目: アパーチャ定義の数値が不正です: {}",
+                    line_no, stmt
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "Gerber {} 行目: アパーチャ定義の数値が不正です: {}",
+                    line_no, stmt
+                ));
+            }
+            params.push(v);
+        }
 
         let aperture = match name {
             "C" => {
@@ -391,7 +418,7 @@ impl GerberParser {
             }
             macro_name => {
                 if let Some(lines) = self.macros.get(macro_name).cloned() {
-                    let primitives = Self::instantiate_macro(&lines, &params, scale);
+                    let primitives = Self::instantiate_macro(&lines, &params, scale, line_no)?;
                     Aperture::Macro { primitives }
                 } else {
                     let d = params.first().copied().unwrap_or(0.1) * scale;
@@ -404,9 +431,15 @@ impl GerberParser {
         };
 
         self.apertures.insert(code, aperture);
+        Ok(())
     }
 
-    fn instantiate_macro(lines: &[String], params: &[f64], scale: f64) -> Vec<MacroPrimitive> {
+    fn instantiate_macro(
+        lines: &[String],
+        params: &[f64],
+        scale: f64,
+        line_no: usize,
+    ) -> Result<Vec<MacroPrimitive>, String> {
         let mut primitives = Vec::new();
         let mut vars: HashMap<usize, f64> = HashMap::new();
         for (i, &val) in params.iter().enumerate() {
@@ -422,17 +455,17 @@ impl GerberParser {
             if s.starts_with('$') {
                 if let Some(eq) = s.find('=') {
                     if let Ok(idx) = s[1..eq].trim().parse::<usize>() {
-                        let val = Self::eval_macro_expr(&s[eq + 1..], &vars);
+                        let val = Self::eval_macro_expr(&s[eq + 1..], &vars, line_no)?;
                         vars.insert(idx, val);
                     }
                     continue;
                 }
             }
 
-            let fields: Vec<f64> = s
-                .split(',')
-                .map(|f| Self::eval_macro_expr(f.trim(), &vars))
-                .collect();
+            let mut fields = Vec::new();
+            for f in s.split(',') {
+                fields.push(Self::eval_macro_expr(f.trim(), &vars, line_no)?);
+            }
 
             if fields.is_empty() {
                 continue;
@@ -519,10 +552,10 @@ impl GerberParser {
                 _ => {}
             }
         }
-        primitives
+        Ok(primitives)
     }
 
-    fn eval_macro_expr(expr: &str, vars: &HashMap<usize, f64>) -> f64 {
+    fn eval_macro_expr(expr: &str, vars: &HashMap<usize, f64>, line_no: usize) -> Result<f64, String> {
         // $n を数値置換してから簡易四則演算を評価
         let mut resolved = String::new();
         let chars: Vec<char> = expr.chars().collect();
@@ -534,6 +567,12 @@ impl GerberParser {
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     num_str.push(chars[i]);
                     i += 1;
+                }
+                if num_str.is_empty() {
+                    return Err(format!(
+                        "Gerber {} 行目: アパーチャマクロ式が不正です: {}",
+                        line_no, expr
+                    ));
                 }
                 let idx = num_str.parse::<usize>().unwrap_or(0);
                 let val = vars.get(&idx).copied().unwrap_or(0.0);
@@ -550,16 +589,25 @@ impl GerberParser {
                 i += 1;
             }
         }
-        Self::eval_arithmetic(&resolved)
+        Self::eval_arithmetic(&resolved, line_no, expr)
     }
 
-    fn eval_arithmetic(s: &str) -> f64 {
+    fn eval_arithmetic(s: &str, line_no: usize, orig_expr: &str) -> Result<f64, String> {
         let s = s.trim();
         if s.is_empty() {
-            return 0.0;
+            return Err(format!(
+                "Gerber {} 行目: アパーチャマクロ式が空または不正です: {}",
+                line_no, orig_expr
+            ));
         }
         if let Ok(v) = s.parse::<f64>() {
-            return v;
+            if v.is_finite() {
+                return Ok(v);
+            }
+            return Err(format!(
+                "Gerber {} 行目: アパーチャマクロ式が非有限値です: {}",
+                line_no, orig_expr
+            ));
         }
         // 加減算（右から探して単項符号を避ける）
         let bytes = s.as_bytes();
@@ -571,9 +619,9 @@ impl GerberParser {
                 b'+' | b'-' if depth == 0 => {
                     let prev = bytes[idx - 1];
                     if prev != b'+' && prev != b'-' && prev != b'*' && prev != b'/' && prev != b'e' && prev != b'E' {
-                        let lhs = Self::eval_arithmetic(&s[..idx]);
-                        let rhs = Self::eval_arithmetic(&s[idx + 1..]);
-                        return if bytes[idx] == b'+' { lhs + rhs } else { lhs - rhs };
+                        let lhs = Self::eval_arithmetic(&s[..idx], line_no, orig_expr)?;
+                        let rhs = Self::eval_arithmetic(&s[idx + 1..], line_no, orig_expr)?;
+                        return Ok(if bytes[idx] == b'+' { lhs + rhs } else { lhs - rhs });
                     }
                 }
                 _ => {}
@@ -585,25 +633,28 @@ impl GerberParser {
                 b')' => depth += 1,
                 b'(' => depth -= 1,
                 b'*' | b'/' if depth == 0 => {
-                    let lhs = Self::eval_arithmetic(&s[..idx]);
-                    let rhs = Self::eval_arithmetic(&s[idx + 1..]);
+                    let lhs = Self::eval_arithmetic(&s[..idx], line_no, orig_expr)?;
+                    let rhs = Self::eval_arithmetic(&s[idx + 1..], line_no, orig_expr)?;
                     return if bytes[idx] == b'*' {
-                        lhs * rhs
+                        Ok(lhs * rhs)
                     } else if rhs.abs() > 1e-12 {
-                        lhs / rhs
+                        Ok(lhs / rhs)
                     } else {
-                        0.0
+                        Err(format!(
+                            "Gerber {} 行目: アパーチャマクロ式でゼロ除算が発生しました: {}",
+                            line_no, orig_expr
+                        ))
                     };
                 }
                 _ => {}
             }
         }
         // 先頭の単項符号処理（例: -0.5, +1.0）
-        if s.starts_with('-') {
-            return -Self::eval_arithmetic(&s[1..]);
+        if let Some(rest) = s.strip_prefix('-') {
+            return Ok(-Self::eval_arithmetic(rest, line_no, orig_expr)?);
         }
-        if s.starts_with('+') {
-            return Self::eval_arithmetic(&s[1..]);
+        if let Some(rest) = s.strip_prefix('+') {
+            return Self::eval_arithmetic(rest, line_no, orig_expr);
         }
         if s.starts_with('(') && s.ends_with(')') {
             // 先頭の '(' が末尾の ')' と対応している場合のみ外側括弧を外す
@@ -622,19 +673,57 @@ impl GerberParser {
                 }
             }
             if encloses_all && d == 0 {
-                return Self::eval_arithmetic(&s[1..s.len() - 1]);
+                return Self::eval_arithmetic(&s[1..s.len() - 1], line_no, orig_expr);
             }
         }
-        0.0
+        Err(format!(
+            "Gerber {} 行目: アパーチャマクロ式が不正です: {}",
+            line_no, orig_expr
+        ))
     }
 
-    fn parse_command(&mut self, cmd: &str) {
+    /// 2次元点列の凸包（反時計回り）を計算する
+    fn convex_hull(points: &[Point2]) -> Vec<Point2> {
+        let mut pts: Vec<Point2> = points.to_vec();
+        pts.sort_by(|a, b| {
+            a.x.partial_cmp(&b.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        pts.dedup_by(|a, b| a.distance_to(b) <= 1e-9);
+        if pts.len() <= 2 {
+            return pts;
+        }
+        let cross = |o: Point2, a: Point2, b: Point2| -> f64 {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        };
+        let mut lower: Vec<Point2> = Vec::new();
+        for &p in &pts {
+            while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 1e-12 {
+                lower.pop();
+            }
+            lower.push(p);
+        }
+        let mut upper: Vec<Point2> = Vec::new();
+        for &p in pts.iter().rev() {
+            while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 1e-12 {
+                upper.pop();
+            }
+            upper.push(p);
+        }
+        lower.pop();
+        upper.pop();
+        lower.extend(upper);
+        lower
+    }
+
+    fn parse_command(&mut self, cmd: &str, line_no: usize) -> Result<(), String> {
         let cmd = cmd.trim_end_matches('*').trim();
         if cmd.is_empty()
             || cmd.starts_with("G04")
             || (cmd.starts_with("G4") && !cmd.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit()))
         {
-            return;
+            return Ok(());
         }
 
         let mut rest = cmd;
@@ -679,18 +768,26 @@ impl GerberParser {
 
         // アパーチャ選択のみのコマンド (D10*, G54D10*)
         if rest.is_empty() {
-            return;
+            return Ok(());
         }
 
         // 座標・I/J・Dコードの抽出
-        let x_val = Self::extract_coord(rest, 'X').map(|s| self.convert_coord_axis(&s, false));
-        let y_val = Self::extract_coord(rest, 'Y').map(|s| self.convert_coord_axis(&s, true));
-        let i_val = Self::extract_coord(rest, 'I')
-            .map(|s| self.convert_coord_axis(&s, false))
-            .unwrap_or(0.0);
-        let j_val = Self::extract_coord(rest, 'J')
-            .map(|s| self.convert_coord_axis(&s, true))
-            .unwrap_or(0.0);
+        let x_val = match Self::extract_coord_token(rest, 'X', line_no, cmd)? {
+            Some(s) => Some(self.convert_coord_axis(&s, false, line_no, cmd, 'X')?),
+            None => None,
+        };
+        let y_val = match Self::extract_coord_token(rest, 'Y', line_no, cmd)? {
+            Some(s) => Some(self.convert_coord_axis(&s, true, line_no, cmd, 'Y')?),
+            None => None,
+        };
+        let i_val = match Self::extract_coord_token(rest, 'I', line_no, cmd)? {
+            Some(s) => self.convert_coord_axis(&s, false, line_no, cmd, 'I')?,
+            None => 0.0,
+        };
+        let j_val = match Self::extract_coord_token(rest, 'J', line_no, cmd)? {
+            Some(s) => self.convert_coord_axis(&s, true, line_no, cmd, 'J')?,
+            None => 0.0,
+        };
 
         let d_code = Self::extract_d_code(rest);
 
@@ -700,7 +797,7 @@ impl GerberParser {
                 self.current_aperture = d;
                 // 座標が同時に含まれない場合は終了
                 if x_val.is_none() && y_val.is_none() {
-                    return;
+                    return Ok(());
                 }
             } else {
                 self.op_mode = d;
@@ -709,7 +806,7 @@ impl GerberParser {
 
         // M02 (終了) など座標がない場合
         if x_val.is_none() && y_val.is_none() && d_code.is_none() {
-            return;
+            return Ok(());
         }
 
         let (new_x, new_y) = match self.notation {
@@ -766,12 +863,43 @@ impl GerberParser {
         } else {
             match op {
                 1 => {
-                    let width = self
-                        .apertures
-                        .get(&self.current_aperture)
+                    let current_ap = self.apertures.get(&self.current_aperture).cloned();
+                    let width = current_ap
+                        .as_ref()
                         .map(|a| a.stroke_width())
                         .unwrap_or(0.1);
                     if self.interp_mode == 1 {
+                        if let Some(Aperture::Rectangle {
+                            width: rw,
+                            height: rh,
+                            ..
+                        }) = current_ap
+                        {
+                            if rw > 1e-6 && rh > 1e-6 {
+                                let hw = rw * 0.5;
+                                let hh = rh * 0.5;
+                                let sweep_pts = [
+                                    Point2::new(self.x - hw, self.y - hh),
+                                    Point2::new(self.x + hw, self.y - hh),
+                                    Point2::new(self.x + hw, self.y + hh),
+                                    Point2::new(self.x - hw, self.y + hh),
+                                    Point2::new(new_x - hw, new_y - hh),
+                                    Point2::new(new_x + hw, new_y - hh),
+                                    Point2::new(new_x + hw, new_y + hh),
+                                    Point2::new(new_x - hw, new_y + hh),
+                                ];
+                                let hull = Self::convex_hull(&sweep_pts);
+                                if hull.len() >= 3 {
+                                    self.geometry.push_polygon(PolygonShape {
+                                        points: hull,
+                                        polarity: self.polarity,
+                                    });
+                                    self.x = new_x;
+                                    self.y = new_y;
+                                    return Ok(());
+                                }
+                            }
+                        }
                         self.geometry.push_segment(Segment {
                             start: Point2::new(self.x, self.y),
                             end: Point2::new(new_x, new_y),
@@ -799,6 +927,7 @@ impl GerberParser {
 
         self.x = new_x;
         self.y = new_y;
+        Ok(())
     }
 
     fn compute_arc_center(
@@ -1139,25 +1268,39 @@ impl GerberParser {
         pts
     }
 
-    fn extract_coord(s: &str, axis: char) -> Option<String> {
+    fn extract_coord_token(
+        s: &str,
+        axis: char,
+        line_no: usize,
+        full_cmd: &str,
+    ) -> Result<Option<String>, String> {
         let bytes = s.as_bytes();
         let target = axis as u8;
         for i in 0..bytes.len() {
             if bytes[i] == target {
                 let mut end = i + 1;
-                if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if matches!(b, b'X' | b'Y' | b'I' | b'J' | b'D' | b'G' | b'M') {
+                        break;
+                    }
                     end += 1;
                 }
-                let start_digits = end;
-                while end < bytes.len() && bytes[end].is_ascii_digit() {
-                    end += 1;
+                let tok = s[i + 1..end].trim();
+                let digits = tok
+                    .strip_prefix('+')
+                    .or_else(|| tok.strip_prefix('-'))
+                    .unwrap_or(tok);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!(
+                        "Gerber {} 行目 ({}): {} 座標の数値が不正です: {}",
+                        line_no, full_cmd, axis, tok
+                    ));
                 }
-                if end > start_digits {
-                    return Some(s[i + 1..end].to_string());
-                }
+                return Ok(Some(tok.to_string()));
             }
         }
-        None
+        Ok(None)
     }
 
     fn extract_d_code(s: &str) -> Option<i32> {
@@ -1173,7 +1316,14 @@ impl GerberParser {
         }
     }
 
-    fn convert_coord_axis(&self, raw: &str, is_y: bool) -> f64 {
+    fn convert_coord_axis(
+        &self,
+        raw: &str,
+        is_y: bool,
+        line_no: usize,
+        full_cmd: &str,
+        axis: char,
+    ) -> Result<f64, String> {
         let (sign, digits) = if let Some(rest) = raw.strip_prefix('-') {
             (-1.0, rest)
         } else if let Some(rest) = raw.strip_prefix('+') {
@@ -1209,8 +1359,20 @@ impl GerberParser {
         let int_part = &padded[..split_pos];
         let dec_part = &padded[split_pos..];
         let num_str = format!("{}.{}", if int_part.is_empty() { "0" } else { int_part }, dec_part);
-        let val = num_str.parse::<f64>().unwrap_or(0.0) * sign;
-        val * self.unit_scale()
+        let parsed = num_str.parse::<f64>().map_err(|_| {
+            format!(
+                "Gerber {} 行目 ({}): {} 座標の変換に失敗しました: {}",
+                line_no, full_cmd, axis, raw
+            )
+        })?;
+        let val = parsed * sign * self.unit_scale();
+        if !val.is_finite() {
+            return Err(format!(
+                "Gerber {} 行目 ({}): {} 座標が非有限値です: {}",
+                line_no, full_cmd, axis, raw
+            ));
+        }
+        Ok(val)
     }
 }
 

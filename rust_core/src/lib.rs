@@ -1617,4 +1617,161 @@ M02*
         assert!(!s.is_empty());
         assert!(s.len() <= 7);
     }
+
+    #[test]
+    fn test_gerber_invalid_coord_and_macro_returns_error() {
+        let bad_coord_gbr = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.200000*%
+D10*
+X10abcY0D01*
+M02*
+";
+        let mut p1 = GerberParser::new();
+        let err1 = p1.parse_checked(bad_coord_gbr).unwrap_err();
+        assert!(err1.contains("5 行目"), "err={}", err1);
+
+        let bad_macro_syntax = "\
+%FSLAX46Y46*%
+%MOMM*%
+%AMBAD*
+21,1,1+abc,1,0,0,0*
+%
+%ADD10BAD*%
+D10*
+X0Y0D03*
+M02*
+";
+        let mut p2 = GerberParser::new();
+        assert!(p2.parse_checked(bad_macro_syntax).is_err());
+
+        let bad_macro_div0 = "\
+%FSLAX46Y46*%
+%MOMM*%
+%AMDIV0*
+21,1,1/0,1,0,0,0*
+%
+%ADD10DIV0*%
+D10*
+X0Y0D03*
+M02*
+";
+        let mut p3 = GerberParser::new();
+        assert!(p3.parse_checked(bad_macro_div0).is_err());
+    }
+
+    #[test]
+    fn test_gerber_rect_aperture_d01_sweep() {
+        // 1. 水平引き (2.0 x 1.0 の矩形を (0,0)->(5,0) へ掃引 -> [-1, 6] x [-0.5, 0.5] の4頂点ポリゴン)
+        let gbr_h = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10R,2.0X1.0*%
+D10*
+X0Y0D02*
+X5000000Y0D01*
+M02*
+";
+        let mut p_h = GerberParser::new();
+        let geom_h = p_h.parse_checked(gbr_h).unwrap();
+        assert_eq!(geom_h.polygons.len(), 1);
+        assert_eq!(geom_h.segments.len(), 0);
+        let pts_h = &geom_h.polygons[0].points;
+        assert_eq!(pts_h.len(), 4);
+        let min_x = pts_h.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let max_x = pts_h.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = pts_h.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let max_y = pts_h.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_x - (-1.0)).abs() < 1e-6);
+        assert!((max_x - 6.0).abs() < 1e-6);
+        assert!((min_y - (-0.5)).abs() < 1e-6);
+        assert!((max_y - 0.5).abs() < 1e-6);
+
+        // 2. 斜め引き (0,0)->(4,3) の矩形掃引は 6 角形の凸包になる
+        let gbr_d = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10R,2.0X1.0*%
+D10*
+X0Y0D02*
+X4000000Y3000000D01*
+M02*
+";
+        let mut p_d = GerberParser::new();
+        let geom_d = p_d.parse_checked(gbr_d).unwrap();
+        assert_eq!(geom_d.polygons.len(), 1);
+        assert_eq!(geom_d.polygons[0].points.len(), 6);
+    }
+
+    #[test]
+    fn test_excellon_invalid_coord_routing_transition_and_g85_errors() {
+        // 1. 不正座標は行番号付きエラーになる
+        let bad_coord = "\
+M48
+METRIC,TZ
+T1C0.800
+%
+T1
+X12.3.4Y5.0
+M30
+";
+        assert!(ExcellonParser::new().parse_checked(bad_coord).is_err());
+
+        // 2. G00->M15->G01->M16 後に G05 なしで生座標が来たらエラー
+        let bad_route_exit = "\
+M48
+METRIC,TZ
+T1C0.800
+%
+T1
+G00X0.0Y0.0
+M15
+G01X10.0Y0.0
+M16
+X30.0Y30.0
+M30
+";
+        assert!(ExcellonParser::new().parse_checked(bad_route_exit).is_err());
+
+        // 3. M16 後にツール切替 T2 を挟めば丸穴として読め、M16 後に G00 で次スロットへ移るのも正常
+        let valid_transitions = "\
+M48
+METRIC,TZ
+T1C1.000
+T2C0.800
+%
+T1
+G00X0.0Y0.0
+M15
+G01X10.0Y0.0
+M16
+G00X20.0Y0.0
+M15
+G01X25.0Y0.0
+M16
+T2
+X30.0Y30.0
+M30
+";
+        let ok_data = ExcellonParser::new().parse_checked(valid_transitions).unwrap();
+        assert_eq!(ok_data.slots.len(), 2);
+        assert_eq!(ok_data.holes.len(), 1);
+        assert!((ok_data.holes[0].position.x - 30.0).abs() < 1e-4);
+
+        // 4. G85 終点欠落と未初期化開始点欠落はエラー、片軸モーダル省略は正常
+        let missing_end = "M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nX10.0Y10.0G85\nM30\n";
+        assert!(ExcellonParser::new().parse_checked(missing_end).is_err());
+
+        let uninit_start = "M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nG85X10.0Y10.0\nM30\n";
+        assert!(ExcellonParser::new().parse_checked(uninit_start).is_err());
+
+        let modal_slot = "M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nX10.0Y20.0G85X15.0\nM30\n";
+        let slot_data = ExcellonParser::new().parse_checked(modal_slot).unwrap();
+        assert_eq!(slot_data.slots.len(), 1);
+        assert!((slot_data.slots[0].start.x - 10.0).abs() < 1e-4);
+        assert!((slot_data.slots[0].start.y - 20.0).abs() < 1e-4);
+        assert!((slot_data.slots[0].end.x - 15.0).abs() < 1e-4);
+        assert!((slot_data.slots[0].end.y - 20.0).abs() < 1e-4);
+    }
 }

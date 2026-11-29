@@ -33,6 +33,7 @@ pub struct ExcellonParser {
     incremental: bool,
     routing_mode: bool,
     tool_down: bool,
+    has_position: bool,
 }
 
 impl ExcellonParser {
@@ -52,6 +53,7 @@ impl ExcellonParser {
             incremental: false,
             routing_mode: false,
             tool_down: false,
+            has_position: false,
         }
     }
 
@@ -60,11 +62,16 @@ impl ExcellonParser {
             .map_err(|e| format!("ドリルファイルの読み込みに失敗しました: {}", e))?;
         let content = String::from_utf8_lossy(&bytes);
         let mut parser = Self::new();
-        Ok(parser.parse(&content))
+        parser.parse_checked(&content)
     }
 
     pub fn parse(&mut self, content: &str) -> DrillData {
-        for raw_line in content.lines() {
+        self.parse_checked(content).unwrap_or_default()
+    }
+
+    pub fn parse_checked(&mut self, content: &str) -> Result<DrillData, String> {
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
@@ -142,8 +149,10 @@ impl ExcellonParser {
 
             // ツール定義 (例: T01C0.800, T1F...S...C0.8)
             if line.starts_with('T') {
+                self.routing_mode = false;
+                self.tool_down = false;
                 if line.contains('C') {
-                    self.parse_tool_definition(line);
+                    self.parse_tool_definition(line, line_no)?;
                 } else {
                     self.parse_tool_selection(line);
                 }
@@ -152,35 +161,43 @@ impl ExcellonParser {
 
             // 長穴 (G85)
             if let Some(g85_pos) = line.find("G85") {
-                self.parse_slot(&line[..g85_pos], &line[g85_pos + 3..]);
+                self.routing_mode = false;
+                self.tool_down = false;
+                self.parse_slot(line_no, line, &line[..g85_pos], &line[g85_pos + 3..])?;
                 continue;
             }
 
             // ルーティング位置決め (G00)
             if let Some(rest) = line.strip_prefix("G00") {
                 self.routing_mode = true;
-                self.update_position_only(rest);
+                self.update_position_only(line_no, line, rest)?;
                 continue;
             }
 
             // ルーティング直線補間 (G01)
             if let Some(rest) = line.strip_prefix("G01") {
                 self.routing_mode = true;
-                self.parse_route_segment(rest);
+                self.parse_route_segment(line_no, line, rest)?;
                 continue;
             }
 
             // 通常座標またはルーティング継続座標
             if line.starts_with('X') || line.starts_with('Y') {
                 if self.routing_mode {
-                    self.parse_route_segment(line);
+                    if !self.tool_down {
+                        return Err(format!(
+                            "Excellon {} 行目 ({}): ルーティングモード終了(G05)または位置決め(G00)がないまま工具上げ状態で座標が指定されました。",
+                            line_no, line
+                        ));
+                    }
+                    self.parse_route_segment(line_no, line, line)?;
                 } else {
-                    self.parse_coordinate(line);
+                    self.parse_coordinate(line_no, line)?;
                 }
             }
         }
 
-        std::mem::take(&mut self.drill_data)
+        Ok(std::mem::take(&mut self.drill_data))
     }
 
     fn check_comment_hints(&mut self, line: &str) {
@@ -200,26 +217,40 @@ impl ExcellonParser {
         }
     }
 
-    fn parse_tool_definition(&mut self, line: &str) {
+    fn parse_tool_definition(&mut self, line: &str, line_no: usize) -> Result<(), String> {
         let digits: String = line[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        let Ok(tool_num) = digits.parse::<i32>() else {
-            return;
-        };
+        let tool_num = digits.parse::<i32>().map_err(|_| {
+            format!(
+                "Excellon {} 行目 ({}): ツール番号が不正です。",
+                line_no, line
+            )
+        })?;
         if let Some(c_pos) = line.find('C') {
             let dia_str: String = line[c_pos + 1..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
-            if let Ok(mut dia) = dia_str.parse::<f64>() {
-                if self.unit == Unit::Inch {
-                    dia *= 25.4;
-                }
-                self.tools.insert(tool_num, dia);
-                if !self.in_header && tool_num != 0 {
-                    self.current_tool = Some(tool_num);
-                }
+            let mut dia = dia_str.parse::<f64>().map_err(|_| {
+                format!(
+                    "Excellon {} 行目 ({}): ツール径が不正です。",
+                    line_no, line
+                )
+            })?;
+            if !dia.is_finite() || dia < 0.0 {
+                return Err(format!(
+                    "Excellon {} 行目 ({}): ツール径が範囲外です。",
+                    line_no, line
+                ));
+            }
+            if self.unit == Unit::Inch {
+                dia *= 25.4;
+            }
+            self.tools.insert(tool_num, dia);
+            if !self.in_header && tool_num != 0 {
+                self.current_tool = Some(tool_num);
             }
         }
+        Ok(())
     }
 
     fn parse_tool_selection(&mut self, line: &str) {
@@ -233,45 +264,81 @@ impl ExcellonParser {
         }
     }
 
-    fn extract_axis(s: &str, axis: char) -> Option<String> {
-        let idx = s.find(axis)?;
-        let val: String = s[idx + 1..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '+' || *c == '-')
-            .collect();
-        if val.is_empty() {
-            None
-        } else {
-            Some(val)
+    fn extract_axis_checked(
+        s: &str,
+        axis: char,
+        line_no: usize,
+        full_line: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(idx) = s.find(axis) else {
+            return Ok(None);
+        };
+        let rest = &s[idx + 1..];
+        let mut end = 0usize;
+        for (i, ch) in rest.char_indices() {
+            if ch.is_ascii_alphabetic() {
+                break;
+            }
+            end = i + ch.len_utf8();
         }
+        let val = rest[..end].trim();
+        if val.is_empty() {
+            return Err(format!(
+                "Excellon {} 行目 ({}): {} 座標の数値が空です。",
+                line_no, full_line, axis
+            ));
+        }
+        Ok(Some(val.to_string()))
     }
 
-    fn resolve_axis(&self, raw_part: &str, axis: char, current: f64) -> f64 {
-        match Self::extract_axis(raw_part, axis) {
+    fn resolve_axis(
+        &self,
+        raw_part: &str,
+        axis: char,
+        current: f64,
+        line_no: usize,
+        full_line: &str,
+    ) -> Result<f64, String> {
+        match Self::extract_axis_checked(raw_part, axis, line_no, full_line)? {
             Some(s) => {
-                let v = self.convert_coord(&s);
+                let v = self.convert_coord(&s, line_no, full_line, axis)?;
                 if self.incremental {
-                    current + v
+                    Ok(current + v)
                 } else {
-                    v
+                    Ok(v)
                 }
             }
-            None => current,
+            None => Ok(current),
         }
     }
 
-    fn update_position_only(&mut self, line: &str) {
-        self.current_x = self.resolve_axis(line, 'X', self.current_x);
-        self.current_y = self.resolve_axis(line, 'Y', self.current_y);
+    fn update_position_only(
+        &mut self,
+        line_no: usize,
+        full_line: &str,
+        line: &str,
+    ) -> Result<(), String> {
+        let nx = self.resolve_axis(line, 'X', self.current_x, line_no, full_line)?;
+        let ny = self.resolve_axis(line, 'Y', self.current_y, line_no, full_line)?;
+        self.current_x = nx;
+        self.current_y = ny;
+        self.has_position = true;
+        Ok(())
     }
 
-    fn parse_route_segment(&mut self, line: &str) {
+    fn parse_route_segment(
+        &mut self,
+        line_no: usize,
+        full_line: &str,
+        line: &str,
+    ) -> Result<(), String> {
         let sx = self.current_x;
         let sy = self.current_y;
-        let ex = self.resolve_axis(line, 'X', sx);
-        let ey = self.resolve_axis(line, 'Y', sy);
+        let ex = self.resolve_axis(line, 'X', sx, line_no, full_line)?;
+        let ey = self.resolve_axis(line, 'Y', sy, line_no, full_line)?;
         self.current_x = ex;
         self.current_y = ey;
+        self.has_position = true;
 
         if self.tool_down {
             if let Some(t) = self.current_tool {
@@ -284,11 +351,13 @@ impl ExcellonParser {
                 }
             }
         }
+        Ok(())
     }
 
-    fn parse_coordinate(&mut self, line: &str) {
-        self.current_x = self.resolve_axis(line, 'X', self.current_x);
-        self.current_y = self.resolve_axis(line, 'Y', self.current_y);
+    fn parse_coordinate(&mut self, line_no: usize, line: &str) -> Result<(), String> {
+        self.current_x = self.resolve_axis(line, 'X', self.current_x, line_no, line)?;
+        self.current_y = self.resolve_axis(line, 'Y', self.current_y, line_no, line)?;
+        self.has_position = true;
 
         if let Some(t) = self.current_tool {
             if let Some(&dia) = self.tools.get(&t) {
@@ -298,17 +367,67 @@ impl ExcellonParser {
                 });
             }
         }
+        Ok(())
     }
 
-    fn parse_slot(&mut self, start_part: &str, end_part: &str) {
-        let sx = self.resolve_axis(start_part, 'X', self.current_x);
-        let sy = self.resolve_axis(start_part, 'Y', self.current_y);
+    fn parse_slot(
+        &mut self,
+        line_no: usize,
+        full_line: &str,
+        start_part: &str,
+        end_part: &str,
+    ) -> Result<(), String> {
+        let start_x_tok = Self::extract_axis_checked(start_part, 'X', line_no, full_line)?;
+        let start_y_tok = Self::extract_axis_checked(start_part, 'Y', line_no, full_line)?;
+        let end_x_tok = Self::extract_axis_checked(end_part, 'X', line_no, full_line)?;
+        let end_y_tok = Self::extract_axis_checked(end_part, 'Y', line_no, full_line)?;
 
-        let ex = self.resolve_axis(end_part, 'X', sx);
-        let ey = self.resolve_axis(end_part, 'Y', sy);
+        if end_x_tok.is_none() && end_y_tok.is_none() {
+            return Err(format!(
+                "Excellon {} 行目 ({}): G85 長穴の終点座標が指定されていません。",
+                line_no, full_line
+            ));
+        }
+        if start_x_tok.is_none() && start_y_tok.is_none() && !self.has_position {
+            return Err(format!(
+                "Excellon {} 行目 ({}): G85 長穴の開始座標が未確定のまま省略されています。",
+                line_no, full_line
+            ));
+        }
+
+        let sx = match start_x_tok {
+            Some(s) => {
+                let v = self.convert_coord(&s, line_no, full_line, 'X')?;
+                if self.incremental { self.current_x + v } else { v }
+            }
+            None => self.current_x,
+        };
+        let sy = match start_y_tok {
+            Some(s) => {
+                let v = self.convert_coord(&s, line_no, full_line, 'Y')?;
+                if self.incremental { self.current_y + v } else { v }
+            }
+            None => self.current_y,
+        };
+
+        let ex = match end_x_tok {
+            Some(s) => {
+                let v = self.convert_coord(&s, line_no, full_line, 'X')?;
+                if self.incremental { sx + v } else { v }
+            }
+            None => sx,
+        };
+        let ey = match end_y_tok {
+            Some(s) => {
+                let v = self.convert_coord(&s, line_no, full_line, 'Y')?;
+                if self.incremental { sy + v } else { v }
+            }
+            None => sy,
+        };
 
         self.current_x = ex;
         self.current_y = ey;
+        self.has_position = true;
 
         if let Some(t) = self.current_tool {
             if let Some(&dia) = self.tools.get(&t) {
@@ -319,11 +438,30 @@ impl ExcellonParser {
                 });
             }
         }
+        Ok(())
     }
 
-    fn convert_coord(&self, raw: &str) -> f64 {
+    fn convert_coord(
+        &self,
+        raw: &str,
+        line_no: usize,
+        full_line: &str,
+        axis: char,
+    ) -> Result<f64, String> {
         let mut val = if raw.contains('.') {
-            raw.parse::<f64>().unwrap_or(0.0)
+            let v = raw.parse::<f64>().map_err(|_| {
+                format!(
+                    "Excellon {} 行目 ({}): {} 座標の数値が不正です: {}",
+                    line_no, full_line, axis, raw
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "Excellon {} 行目 ({}): {} 座標が非有限値です: {}",
+                    line_no, full_line, axis, raw
+                ));
+            }
+            v
         } else {
             let (sign, digits) = if let Some(r) = raw.strip_prefix('-') {
                 (-1.0, r)
@@ -332,6 +470,12 @@ impl ExcellonParser {
             } else {
                 (1.0, raw)
             };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "Excellon {} 行目 ({}): {} 座標の数値が不正です: {}",
+                    line_no, full_line, axis, raw
+                ));
+            }
             let total = self.fmt_int + self.fmt_dec;
             let padded = match self.zero_mode {
                 // TZ (Trailing Zeroes kept): 先頭ゼロが省略されているため左側を 0 埋めする
@@ -343,12 +487,24 @@ impl ExcellonParser {
             let int_part = &padded[..split_pos];
             let dec_part = &padded[split_pos..];
             let num = format!("{}.{}", if int_part.is_empty() { "0" } else { int_part }, dec_part);
-            sign * num.parse::<f64>().unwrap_or(0.0)
+            let parsed = num.parse::<f64>().map_err(|_| {
+                format!(
+                    "Excellon {} 行目 ({}): {} 座標の変換に失敗しました: {}",
+                    line_no, full_line, axis, raw
+                )
+            })?;
+            if !parsed.is_finite() {
+                return Err(format!(
+                    "Excellon {} 行目 ({}): {} 座標が非有限値です: {}",
+                    line_no, full_line, axis, raw
+                ));
+            }
+            sign * parsed
         };
 
         if self.unit == Unit::Inch {
             val *= 25.4;
         }
-        val
+        Ok(val)
     }
 }

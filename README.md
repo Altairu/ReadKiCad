@@ -68,8 +68,8 @@ cargo test
 `v` から始まるバージョンタグをプッシュすると、GitHub Actions が Windows x64 用 `ReadKiCad.dll` および配布アーカイブをビルドして自動で Releases に公開します。
 
 ```powershell
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 ## NCVC への導入手順
@@ -82,7 +82,8 @@ git push origin v0.3.0
 * 基板外形ガーバー (`Edge_Cuts` / `outline` / `boardoutline` / `profile` を含むファイル名、または `.gm1` / `.gko`)
   * `Edge_Cuts` レイヤへ取り込みます。
 * 銅箔ガーバー (`B_Cu` / `CuBottom` / `.gbl` / `F_Cu` / `CuTop` / `.gtl` / `.gbr`)
-  * Dark 極性の結合と Clear 極性の減算を行った統合銅箔輪郭またはアイソレーション輪郭を生成し、`B_Cu` / `F_Cu` / `Copper`（アイソレーション時は末尾に `_Iso`）レイヤへ取り込みます。
+  * Dark 極性の結合と Clear 極性の減算を描画順で行った統合銅箔輪郭またはアイソレーション輪郭を生成し、`B_Cu` / `F_Cu` / `Copper`（アイソレーション時は末尾に `_Iso`）レイヤへ取り込みます。
+  * 矩形アパーチャによる `D01` 直線描画は開始位置と終了位置の凸包ポリゴンとして厳密に掃引します。長円 / 多角形 / マクロアパーチャによる線描画と非円形アパーチャでの円弧描画は代表幅の丸ストロークで近似します。
 * Excellon ドリル (`.drl` / `.xln` / `.exc`)
   * ドリル穴をツール径別の `Drill_D{径}` レイヤの円または点として、長穴スロットを `Slot_D{径}` レイヤの線分として取り込みます。
 

@@ -1,0 +1,46 @@
+﻿param(
+    [string]$SdkDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$rustDir = Join-Path $root "rust_core"
+$slnPath = Join-Path $root "cpp_addin\ReadKiCad.sln"
+
+$msbuild = $null
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswhere) {
+    $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($msbuild) -or -not (Test-Path $msbuild)) {
+    $msbuild = "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe"
+}
+if (-not (Test-Path $msbuild)) {
+    throw "MSBuild.exe が見つかりませんでした。Visual Studio 2026 (C++ ビルドツール) を確認してください。"
+}
+
+if ([string]::IsNullOrWhiteSpace($SdkDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_DIR)) {
+    $SdkDir = $env:NCVC_SDK_DIR
+}
+
+Write-Host "=== Rust コアのビルド (Release) ==="
+Push-Location $rustDir
+try {
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+finally {
+    Pop-Location
+}
+
+Write-Host "=== C++ アドイン DLL のビルド (Release|x64) ==="
+$msbuildArgs = @($slnPath, "/p:Configuration=Release", "/p:Platform=x64", "/m")
+if (-not [string]::IsNullOrWhiteSpace($SdkDir)) {
+    $msbuildArgs += "/p:NCVC_SDK_DIR=$SdkDir"
+}
+
+& $msbuild @msbuildArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$dllPath = Join-Path $root "cpp_addin\x64\Release\ReadKiCad.dll"
+Write-Host "完了: $dllPath"

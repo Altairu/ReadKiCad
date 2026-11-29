@@ -1,0 +1,15 @@
+[package]
+name = "readkicad_core"
+version = "0.1.0"
+edition = "2021"
+description = "NCVC KiCad アドイン用パーサおよび幾何変換コア"
+
+[lib]
+name = "readkicad_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+i_overlay = "9.1.0"
+
+[profile.release]
+opt-level = 3

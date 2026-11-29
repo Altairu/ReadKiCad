@@ -1,0 +1,14 @@
+rust_core/target/
+cpp_addin/x64/
+cpp_addin/Release/
+cpp_addin/Debug/
+cpp_addin/.vs/
+*.user
+*.pdb
+*.map
+*.iobj
+*.ipdb
+*.lib
+*.exp
+*.res
+*.aps

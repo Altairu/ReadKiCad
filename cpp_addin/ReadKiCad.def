@@ -1,0 +1,8 @@
+LIBRARY ReadKiCad
+
+EXPORTS
+    NCVC_Initialize
+    ReadKiCad_Menu
+    ReadKiCad_Opt
+    ReadKiCad
+    ReadKiCad_Batch

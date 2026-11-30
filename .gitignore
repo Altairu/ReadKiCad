@@ -15,3 +15,6 @@ cpp_addin/.vs/
 release/
 NCVC.SDK/
 .gemini/
+# Antigravity Deck hooks
+.agents/hooks.json
+.agents/scripts/deck-hook.mjs

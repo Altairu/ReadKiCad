@@ -29,10 +29,8 @@ static const char* g_szModuleName = "ReadKiCad";
 static const char* g_szSerialFunc = "ReadKiCad";
 static const char* g_szBatchFunc = "ReadKiCad_Batch";
 
-static const size_t RK_PATH_BUF_LEN = 4096;
-
 struct PendingInput {
-    std::string path;
+    std::wstring path;
     int32_t kind;
 };
 
@@ -42,32 +40,75 @@ static RkCuttingParams g_cuttingParams;
 static int32_t g_autoExportNci = 0;
 static int32_t g_prefixNciByBoard = 0;
 static std::vector<PendingInput> g_pendingBatchInputs;
-static char g_lastDir[RK_PATH_BUF_LEN] = { 0 };
+static std::wstring g_lastDir;
 
-// 文字列を UTF-8 から CP_ACP (Shift-JIS) へ変換する
-static BOOL ConvertUtf8ToAcp(const char* src, std::string& outAcp)
+static BOOL ConvertWideToUtf8(const wchar_t* src, std::string& outUtf8)
 {
     if (!src) {
         return FALSE;
     }
-    int wideLen = ::MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
+    int utf8Len = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, src, -1, NULL, 0, NULL, NULL);
+    if (utf8Len <= 0) {
+        return FALSE;
+    }
+    std::vector<char> utf8Buf(static_cast<size_t>(utf8Len));
+    if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, src, -1, utf8Buf.data(), utf8Len, NULL, NULL) <= 0) {
+        return FALSE;
+    }
+    outUtf8.assign(utf8Buf.data());
+    return TRUE;
+}
+
+static BOOL ConvertUtf8ToWide(const char* src, std::wstring& outWide)
+{
+    if (!src) {
+        return FALSE;
+    }
+    int wideLen = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, NULL, 0);
     if (wideLen <= 0) {
-        outAcp.assign(src);
         return FALSE;
     }
     std::vector<wchar_t> wideBuf(static_cast<size_t>(wideLen));
-    if (::MultiByteToWideChar(CP_UTF8, 0, src, -1, wideBuf.data(), wideLen) <= 0) {
-        outAcp.assign(src);
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, wideBuf.data(), wideLen) <= 0) {
         return FALSE;
     }
-    int acpLen = ::WideCharToMultiByte(CP_ACP, 0, wideBuf.data(), -1, NULL, 0, NULL, NULL);
+    outWide.assign(wideBuf.data());
+    return TRUE;
+}
+
+static BOOL ConvertAcpToWide(const char* src, std::wstring& outWide)
+{
+    if (!src) {
+        return FALSE;
+    }
+    int wideLen = ::MultiByteToWideChar(CP_ACP, 0, src, -1, NULL, 0);
+    if (wideLen <= 0) {
+        return FALSE;
+    }
+    std::vector<wchar_t> wideBuf(static_cast<size_t>(wideLen));
+    if (::MultiByteToWideChar(CP_ACP, 0, src, -1, wideBuf.data(), wideLen) <= 0) {
+        return FALSE;
+    }
+    outWide.assign(wideBuf.data());
+    return TRUE;
+}
+
+static BOOL ConvertWideToAcp(const wchar_t* src, std::string& outAcp)
+{
+    if (!src) {
+        return FALSE;
+    }
+    UINT codePage = ::GetACP();
+    DWORD flags = (codePage == CP_UTF8) ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+    BOOL usedDefaultChar = FALSE;
+    BOOL* usedDefaultCharPtr = (codePage == CP_UTF8) ? NULL : &usedDefaultChar;
+    int acpLen = ::WideCharToMultiByte(codePage, flags, src, -1, NULL, 0, NULL, NULL);
     if (acpLen <= 0) {
-        outAcp.assign(src);
         return FALSE;
     }
     std::vector<char> acpBuf(static_cast<size_t>(acpLen));
-    if (::WideCharToMultiByte(CP_ACP, 0, wideBuf.data(), -1, acpBuf.data(), acpLen, NULL, NULL) <= 0) {
-        outAcp.assign(src);
+    if (::WideCharToMultiByte(codePage, flags, src, -1, acpBuf.data(), acpLen, NULL, usedDefaultCharPtr) <= 0 ||
+        usedDefaultChar) {
         return FALSE;
     }
     outAcp.assign(acpBuf.data());
@@ -100,13 +141,13 @@ static void FormatDouble(double val, char* buf, size_t bufSize)
     }
 }
 
-static std::string ExtractDirectoryPath(const std::string& fullPath)
+static std::wstring ExtractDirectoryPath(const std::wstring& fullPath)
 {
-    size_t pos = fullPath.find_last_of("\\/");
-    if (pos == std::string::npos) {
-        return std::string();
+    size_t pos = fullPath.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) {
+        return std::wstring();
     }
-    if (pos == 2 && fullPath.size() >= 3 && fullPath[1] == ':') {
+    if (pos == 2 && fullPath.size() >= 3 && fullPath[1] == L':') {
         return fullPath.substr(0, 3);
     }
     if (pos == 0) {
@@ -115,33 +156,35 @@ static std::string ExtractDirectoryPath(const std::string& fullPath)
     return fullPath.substr(0, pos);
 }
 
-static std::string ToLowerAscii(const std::string& s)
+static std::wstring ToLowerAscii(const std::wstring& s)
 {
-    std::string out = s;
+    std::wstring out = s;
     for (size_t i = 0; i < out.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[i])));
+        if (out[i] >= L'A' && out[i] <= L'Z') {
+            out[i] = static_cast<wchar_t>(out[i] - L'A' + L'a');
+        }
     }
     return out;
 }
 
-static std::string ExtractBoardPrefix(const std::string& fullPath)
+static std::wstring ExtractBoardPrefix(const std::wstring& fullPath)
 {
-    size_t slash = fullPath.find_last_of("\\/");
-    std::string fileName = (slash == std::string::npos) ? fullPath : fullPath.substr(slash + 1);
-    size_t dot = fileName.find_last_of('.');
-    std::string stem = (dot == std::string::npos) ? fileName : fileName.substr(0, dot);
+    size_t slash = fullPath.find_last_of(L"\\/");
+    std::wstring fileName = (slash == std::wstring::npos) ? fullPath : fullPath.substr(slash + 1);
+    size_t dot = fileName.find_last_of(L'.');
+    std::wstring stem = (dot == std::wstring::npos) ? fileName : fileName.substr(0, dot);
 
-    static const char* kSuffixes[] = {
-        "-edge_cuts", "_edge_cuts", "-edge.cuts", "_edge.cuts",
-        "-b_cu", "_b_cu", "-b.cu", "_b.cu",
-        "-f_cu", "_f_cu", "-f.cu", "_f.cu",
-        "-cubottom", "_cubottom", "-cutop", "_cutop",
-        "-npth", "_npth", "-pth", "_pth",
-        "-drl", "_drl", "-outline", "_outline", "-boardoutline", "_boardoutline", "-profile", "_profile"
+    static const wchar_t* kSuffixes[] = {
+        L"-edge_cuts", L"_edge_cuts", L"-edge.cuts", L"_edge.cuts",
+        L"-b_cu", L"_b_cu", L"-b.cu", L"_b.cu",
+        L"-f_cu", L"_f_cu", L"-f.cu", L"_f.cu",
+        L"-cubottom", L"_cubottom", L"-cutop", L"_cutop",
+        L"-npth", L"_npth", L"-pth", L"_pth",
+        L"-drl", L"_drl", L"-outline", L"_outline", L"-boardoutline", L"_boardoutline", L"-profile", L"_profile"
     };
-    std::string lowerStem = ToLowerAscii(stem);
+    std::wstring lowerStem = ToLowerAscii(stem);
     for (size_t i = 0; i < SIZEOF(kSuffixes); ++i) {
-        std::string suf(kSuffixes[i]);
+        std::wstring suf(kSuffixes[i]);
         if (lowerStem.size() > suf.size() &&
             lowerStem.compare(lowerStem.size() - suf.size(), suf.size(), suf) == 0) {
             stem.erase(stem.size() - suf.size());
@@ -150,7 +193,6 @@ static std::string ExtractBoardPrefix(const std::string& fullPath)
     }
     return stem;
 }
-// 文字列を CP_ACP から UTF-8 へ変換する
 static BOOL ConvertAcpToUtf8(const char* src, std::string& outUtf8)
 {
     if (!src) {
@@ -608,18 +650,18 @@ static BOOL ApplyCuttingControls(HWND hDlg)
 
 static BOOL ExportNciFilesToFolder(
     HWND hOwner,
-    const char* dirAcp,
-    const char* nclNameAcp,
-    const char* filePrefixAcp,
+    const std::wstring& dir,
+    const std::wstring& nclName,
+    const std::wstring& filePrefix,
     const std::vector<std::string>& layers
 )
 {
     std::string dirUtf8;
     std::string nclUtf8;
     std::string prefixUtf8;
-    if (!ConvertAcpToUtf8(dirAcp, dirUtf8) ||
-        !ConvertAcpToUtf8(nclNameAcp ? nclNameAcp : "", nclUtf8) ||
-        !ConvertAcpToUtf8(filePrefixAcp ? filePrefixAcp : "", prefixUtf8)) {
+    if (!ConvertWideToUtf8(dir.c_str(), dirUtf8) ||
+        !ConvertWideToUtf8(nclName.c_str(), nclUtf8) ||
+        !ConvertWideToUtf8(filePrefix.c_str(), prefixUtf8)) {
         ::MessageBoxA(hOwner, "出力先パスの文字コード変換に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
         return FALSE;
     }
@@ -648,13 +690,14 @@ static BOOL ExportNciFilesToFolder(
             &g_cuttingParams,
             errBuf,
             sizeof(errBuf))) {
-        std::string errAcp;
-        const char* dispErr = ".nci / .ncl ファイルの書き出しに失敗しました。";
+        std::wstring errWide;
+        const wchar_t* dispErr = L".nci / .ncl ファイルの書き出しに失敗しました。";
         if (errBuf[0] != '\0') {
-            ConvertUtf8ToAcp(errBuf, errAcp);
-            dispErr = errAcp.c_str();
+            if (ConvertUtf8ToWide(errBuf, errWide)) {
+                dispErr = errWide.c_str();
+            }
         }
-        ::MessageBoxA(hOwner, dispErr, "ReadKiCad", MB_OK | MB_ICONSTOP);
+        ::MessageBoxW(hOwner, dispErr, L"ReadKiCad", MB_OK | MB_ICONSTOP);
         return FALSE;
     }
     return TRUE;
@@ -681,28 +724,28 @@ static INT_PTR CALLBACK CuttingDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARA
             }
             SaveOptionsToRegistry();
 
-            char szOut[RK_PATH_BUF_LEN] = "pcb_layers.ncl";
-            OPENFILENAMEA ofn;
+            wchar_t szOut[32768] = L"pcb_layers.ncl";
+            OPENFILENAMEW ofn;
             ::ZeroMemory(&ofn, sizeof(ofn));
             ofn.lStructSize = sizeof(ofn);
             ofn.hwndOwner = hDlg;
-            ofn.lpstrFilter = "NCVC Layer File (*.ncl)\0*.ncl\0All Files (*.*)\0*.*\0\0";
+            ofn.lpstrFilter = L"NCVC Layer File (*.ncl)\0*.ncl\0All Files (*.*)\0*.*\0\0";
             ofn.lpstrFile = szOut;
-            ofn.nMaxFile = sizeof(szOut);
-            ofn.lpstrInitialDir = (g_lastDir[0] != '\0') ? g_lastDir : NULL;
+            ofn.nMaxFile = static_cast<DWORD>(SIZEOF(szOut));
+            ofn.lpstrInitialDir = g_lastDir.empty() ? NULL : g_lastDir.c_str();
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-            ofn.lpstrDefExt = "ncl";
+            ofn.lpstrDefExt = L"ncl";
 
-            if (::GetSaveFileNameA(&ofn)) {
-                std::string fullOut(szOut);
-                std::string dirPath = ExtractDirectoryPath(fullOut);
-                size_t slashPos = fullOut.find_last_of("\\/");
-                std::string fileName = (slashPos == std::string::npos) ? fullOut : fullOut.substr(slashPos + 1);
+            if (::GetSaveFileNameW(&ofn)) {
+                std::wstring fullOut(szOut);
+                std::wstring dirPath = ExtractDirectoryPath(fullOut);
+                size_t slashPos = fullOut.find_last_of(L"\\/");
+                std::wstring fileName = (slashPos == std::wstring::npos) ? fullOut : fullOut.substr(slashPos + 1);
                 if (!dirPath.empty()) {
-                    ::lstrcpynA(g_lastDir, dirPath.c_str(), sizeof(g_lastDir));
+                    g_lastDir = dirPath;
                 }
                 std::vector<std::string> emptyLayers;
-                if (ExportNciFilesToFolder(hDlg, dirPath.c_str(), fileName.c_str(), "", emptyLayers)) {
+                if (ExportNciFilesToFolder(hDlg, dirPath, fileName, L"", emptyLayers)) {
                     ::MessageBoxA(
                         hDlg,
                         "pcb_copper.nci / pcb_edge.nci / pcb_drill.nci と .ncl を書き出しました。",
@@ -731,39 +774,44 @@ static INT_PTR CALLBACK CuttingDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARA
     return FALSE;
 }
 
-static void AutoFillCompanionFiles(HWND hDlg, const std::string& selectedPath)
+static std::wstring GetDialogText(HWND hDlg, int controlId)
 {
-    std::string dir = ExtractDirectoryPath(selectedPath);
+    HWND hControl = ::GetDlgItem(hDlg, controlId);
+    int textLen = ::GetWindowTextLengthW(hControl);
+    std::vector<wchar_t> text(static_cast<size_t>(textLen) + 1);
+    int copied = ::GetDlgItemTextW(hDlg, controlId, text.data(), static_cast<int>(text.size()));
+    return std::wstring(text.data(), static_cast<size_t>(copied));
+}
+
+static void AutoFillCompanionFiles(HWND hDlg, const std::wstring& selectedPath)
+{
+    std::wstring dir = ExtractDirectoryPath(selectedPath);
     if (dir.empty()) {
         return;
     }
-    std::string prefix = ExtractBoardPrefix(selectedPath);
-    std::string lowerPrefix = ToLowerAscii(prefix);
+    std::wstring prefix = ExtractBoardPrefix(selectedPath);
+    std::wstring lowerPrefix = ToLowerAscii(prefix);
 
-    std::string searchPattern = dir;
-    if (searchPattern.back() != '\\' && searchPattern.back() != '/') {
-        searchPattern.push_back('\\');
+    std::wstring searchPattern = dir;
+    if (searchPattern.back() != L'\\' && searchPattern.back() != L'/') {
+        searchPattern.push_back(L'\\');
     }
-    std::string dirWithSlash = searchPattern;
-    searchPattern += "*.*";
+    std::wstring dirWithSlash = searchPattern;
+    searchPattern += L"*.*";
 
-    char curCopper[RK_PATH_BUF_LEN] = { 0 };
-    char curEdge[RK_PATH_BUF_LEN] = { 0 };
-    char curPth[RK_PATH_BUF_LEN] = { 0 };
-    char curNpth[RK_PATH_BUF_LEN] = { 0 };
-    ::GetDlgItemTextA(hDlg, IDC_EDIT_COPPER, curCopper, sizeof(curCopper));
-    ::GetDlgItemTextA(hDlg, IDC_EDIT_EDGE, curEdge, sizeof(curEdge));
-    ::GetDlgItemTextA(hDlg, IDC_EDIT_DRILL, curPth, sizeof(curPth));
-    ::GetDlgItemTextA(hDlg, IDC_EDIT_DRILL_NPTH, curNpth, sizeof(curNpth));
+    std::wstring curCopper = GetDialogText(hDlg, IDC_EDIT_COPPER);
+    std::wstring curEdge = GetDialogText(hDlg, IDC_EDIT_EDGE);
+    std::wstring curPth = GetDialogText(hDlg, IDC_EDIT_DRILL);
+    std::wstring curNpth = GetDialogText(hDlg, IDC_EDIT_DRILL_NPTH);
 
-    std::string bestCopper;
-    std::string bestEdge;
-    std::string bestPth;
-    std::string bestNpth;
+    std::wstring bestCopper;
+    std::wstring bestEdge;
+    std::wstring bestPth;
+    std::wstring bestNpth;
     int bestCopperScore = -1;
 
-    WIN32_FIND_DATAA fd;
-    HANDLE hFind = ::FindFirstFileA(searchPattern.c_str(), &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = ::FindFirstFileW(searchPattern.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
         return;
     }
@@ -772,18 +820,26 @@ static void AutoFillCompanionFiles(HWND hDlg, const std::string& selectedPath)
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             continue;
         }
-        std::string name(fd.cFileName);
-        std::string lower = ToLowerAscii(name);
-        if (!lowerPrefix.empty() && lower.compare(0, lowerPrefix.size(), lowerPrefix) != 0) {
+        std::wstring name(fd.cFileName);
+        std::wstring lower = ToLowerAscii(name);
+        if (!lowerPrefix.empty() &&
+            (lower.size() < lowerPrefix.size() ||
+            ::CompareStringOrdinal(
+                lower.c_str(),
+                static_cast<int>(lowerPrefix.size()),
+                lowerPrefix.c_str(),
+                static_cast<int>(lowerPrefix.size()),
+                TRUE
+            ) != CSTR_EQUAL)) {
             continue;
         }
 
-        size_t dot = lower.find_last_of('.');
-        std::string ext = (dot == std::string::npos) ? "" : lower.substr(dot + 1);
-        std::string full = dirWithSlash + name;
+        size_t dot = lower.find_last_of(L'.');
+        std::wstring ext = (dot == std::wstring::npos) ? L"" : lower.substr(dot + 1);
+        std::wstring full = dirWithSlash + name;
 
-        if (ext == "drl" || ext == "xln" || ext == "exc") {
-            if (lower.find("npth") != std::string::npos) {
+        if (ext == L"drl" || ext == L"xln" || ext == L"exc") {
+            if (lower.find(L"npth") != std::wstring::npos) {
                 if (bestNpth.empty()) {
                     bestNpth = full;
                 }
@@ -792,25 +848,25 @@ static void AutoFillCompanionFiles(HWND hDlg, const std::string& selectedPath)
                     bestPth = full;
                 }
             }
-        } else if (ext == "gbr" || ext == "gbl" || ext == "gtl" || ext == "gm1" || ext == "gko") {
+        } else if (ext == L"gbr" || ext == L"gbl" || ext == L"gtl" || ext == L"gm1" || ext == L"gko") {
             bool isEdge =
-                (lower.find("edge_cuts") != std::string::npos ||
-                 lower.find("edge.cuts") != std::string::npos ||
-                 lower.find("outline") != std::string::npos ||
-                 lower.find("boardoutline") != std::string::npos ||
-                 lower.find("profile") != std::string::npos ||
-                 ext == "gm1" || ext == "gko");
+                (lower.find(L"edge_cuts") != std::wstring::npos ||
+                 lower.find(L"edge.cuts") != std::wstring::npos ||
+                 lower.find(L"outline") != std::wstring::npos ||
+                 lower.find(L"boardoutline") != std::wstring::npos ||
+                 lower.find(L"profile") != std::wstring::npos ||
+                 ext == L"gm1" || ext == L"gko");
             if (isEdge) {
                 if (bestEdge.empty()) {
                     bestEdge = full;
                 }
             } else {
                 int score = -1;
-                if (lower.find("b_cu") != std::string::npos || lower.find("b.cu") != std::string::npos ||
-                    lower.find("cubottom") != std::string::npos || ext == "gbl") {
+                if (lower.find(L"b_cu") != std::wstring::npos || lower.find(L"b.cu") != std::wstring::npos ||
+                    lower.find(L"cubottom") != std::wstring::npos || ext == L"gbl") {
                     score = 3;
-                } else if (lower.find("f_cu") != std::string::npos || lower.find("f.cu") != std::string::npos ||
-                           lower.find("cutop") != std::string::npos || ext == "gtl") {
+                } else if (lower.find(L"f_cu") != std::wstring::npos || lower.find(L"f.cu") != std::wstring::npos ||
+                           lower.find(L"cutop") != std::wstring::npos || ext == L"gtl") {
                     score = 2;
                 }
                 if (score > bestCopperScore) {
@@ -819,47 +875,50 @@ static void AutoFillCompanionFiles(HWND hDlg, const std::string& selectedPath)
                 }
             }
         }
-    } while (::FindNextFileA(hFind, &fd));
+    } while (::FindNextFileW(hFind, &fd));
 
     ::FindClose(hFind);
 
-    if (curCopper[0] == '\0' && !bestCopper.empty()) {
-        ::SetDlgItemTextA(hDlg, IDC_EDIT_COPPER, bestCopper.c_str());
+    if (curCopper.empty() && !bestCopper.empty()) {
+        ::SetDlgItemTextW(hDlg, IDC_EDIT_COPPER, bestCopper.c_str());
     }
-    if (curEdge[0] == '\0' && !bestEdge.empty()) {
-        ::SetDlgItemTextA(hDlg, IDC_EDIT_EDGE, bestEdge.c_str());
+    if (curEdge.empty() && !bestEdge.empty()) {
+        ::SetDlgItemTextW(hDlg, IDC_EDIT_EDGE, bestEdge.c_str());
     }
-    if (curPth[0] == '\0' && !bestPth.empty()) {
-        ::SetDlgItemTextA(hDlg, IDC_EDIT_DRILL, bestPth.c_str());
+    if (curPth.empty() && !bestPth.empty()) {
+        ::SetDlgItemTextW(hDlg, IDC_EDIT_DRILL, bestPth.c_str());
     }
-    if (curNpth[0] == '\0' && !bestNpth.empty()) {
-        ::SetDlgItemTextA(hDlg, IDC_EDIT_DRILL_NPTH, bestNpth.c_str());
+    if (curNpth.empty() && !bestNpth.empty()) {
+        ::SetDlgItemTextW(hDlg, IDC_EDIT_DRILL_NPTH, bestNpth.c_str());
     }
 }
 
-static void BrowseFileToEdit(HWND hDlg, int editId, const char* filter, const char* defExt)
+static void BrowseFileToEdit(HWND hDlg, int editId, const wchar_t* filter, const wchar_t* defExt)
 {
-    char szFile[RK_PATH_BUF_LEN] = { 0 };
-    ::GetDlgItemTextA(hDlg, editId, szFile, sizeof(szFile));
+    std::vector<wchar_t> szFile(32768, L'\0');
+    std::wstring curPath = GetDialogText(hDlg, editId);
+    size_t copyLen = (std::min)(curPath.size(), szFile.size() - 1);
+    std::copy(curPath.begin(), curPath.begin() + copyLen, szFile.begin());
 
-    OPENFILENAMEA ofn;
+    OPENFILENAMEW ofn;
     ::ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hDlg;
     ofn.lpstrFilter = filter;
-    ofn.lpstrFile = szFile;
-    ofn.nMaxFile = sizeof(szFile);
-    ofn.lpstrInitialDir = (szFile[0] == '\0' && g_lastDir[0] != '\0') ? g_lastDir : NULL;
+    ofn.lpstrFile = szFile.data();
+    ofn.nMaxFile = static_cast<DWORD>(szFile.size());
+    ofn.lpstrInitialDir = (curPath.empty() && !g_lastDir.empty()) ? g_lastDir.c_str() : NULL;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrDefExt = defExt;
 
-    if (::GetOpenFileNameA(&ofn)) {
-        ::SetDlgItemTextA(hDlg, editId, szFile);
-        std::string dir = ExtractDirectoryPath(szFile);
+    if (::GetOpenFileNameW(&ofn)) {
+        std::wstring selectedPath(szFile.data());
+        ::SetDlgItemTextW(hDlg, editId, selectedPath.c_str());
+        std::wstring dir = ExtractDirectoryPath(selectedPath);
         if (!dir.empty()) {
-            ::lstrcpynA(g_lastDir, dir.c_str(), sizeof(g_lastDir));
+            g_lastDir = dir;
         }
-        AutoFillCompanionFiles(hDlg, szFile);
+        AutoFillCompanionFiles(hDlg, selectedPath);
     }
 }
 
@@ -877,8 +936,8 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             BrowseFileToEdit(
                 hDlg,
                 IDC_EDIT_COPPER,
-                "Gerber Files (*.gbr;*.gbl;*.gtl)\0*.gbr;*.gbl;*.gtl\0All Files (*.*)\0*.*\0\0",
-                "gbr"
+                L"Gerber Files (*.gbr;*.gbl;*.gtl)\0*.gbr;*.gbl;*.gtl\0All Files (*.*)\0*.*\0\0",
+                L"gbr"
             );
             return TRUE;
 
@@ -886,8 +945,8 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             BrowseFileToEdit(
                 hDlg,
                 IDC_EDIT_EDGE,
-                "Edge Cuts Gerber (*.gbr;*.gm1;*.gko)\0*.gbr;*.gm1;*.gko\0All Files (*.*)\0*.*\0\0",
-                "gbr"
+                L"Edge Cuts Gerber (*.gbr;*.gm1;*.gko)\0*.gbr;*.gm1;*.gko\0All Files (*.*)\0*.*\0\0",
+                L"gbr"
             );
             return TRUE;
 
@@ -895,8 +954,8 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             BrowseFileToEdit(
                 hDlg,
                 IDC_EDIT_DRILL,
-                "Excellon Drill (*.drl;*.xln;*.exc)\0*.drl;*.xln;*.exc\0All Files (*.*)\0*.*\0\0",
-                "drl"
+                L"Excellon Drill (*.drl;*.xln;*.exc)\0*.drl;*.xln;*.exc\0All Files (*.*)\0*.*\0\0",
+                L"drl"
             );
             return TRUE;
 
@@ -904,8 +963,8 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             BrowseFileToEdit(
                 hDlg,
                 IDC_EDIT_DRILL_NPTH,
-                "Excellon Drill (*.drl;*.xln;*.exc)\0*.drl;*.xln;*.exc\0All Files (*.*)\0*.*\0\0",
-                "drl"
+                L"Excellon Drill (*.drl;*.xln;*.exc)\0*.drl;*.xln;*.exc\0All Files (*.*)\0*.*\0\0",
+                L"drl"
             );
             return TRUE;
 
@@ -925,16 +984,12 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             return TRUE;
 
         case IDOK: {
-            char copper[RK_PATH_BUF_LEN] = { 0 };
-            char edge[RK_PATH_BUF_LEN] = { 0 };
-            char drillPth[RK_PATH_BUF_LEN] = { 0 };
-            char drillNpth[RK_PATH_BUF_LEN] = { 0 };
-            ::GetDlgItemTextA(hDlg, IDC_EDIT_COPPER, copper, sizeof(copper));
-            ::GetDlgItemTextA(hDlg, IDC_EDIT_EDGE, edge, sizeof(edge));
-            ::GetDlgItemTextA(hDlg, IDC_EDIT_DRILL, drillPth, sizeof(drillPth));
-            ::GetDlgItemTextA(hDlg, IDC_EDIT_DRILL_NPTH, drillNpth, sizeof(drillNpth));
+            std::wstring copper = GetDialogText(hDlg, IDC_EDIT_COPPER);
+            std::wstring edge = GetDialogText(hDlg, IDC_EDIT_EDGE);
+            std::wstring drillPth = GetDialogText(hDlg, IDC_EDIT_DRILL);
+            std::wstring drillNpth = GetDialogText(hDlg, IDC_EDIT_DRILL_NPTH);
 
-            if (copper[0] == '\0' && edge[0] == '\0' && drillPth[0] == '\0' && drillNpth[0] == '\0') {
+            if (copper.empty() && edge.empty() && drillPth.empty() && drillNpth.empty()) {
                 ::MessageBoxA(hDlg, "少なくとも1つのファイルを選択してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
                 return TRUE;
             }
@@ -944,16 +999,16 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             SaveOptionsToRegistry();
 
             g_pendingBatchInputs.clear();
-            if (copper[0] != '\0') {
+            if (!copper.empty()) {
                 g_pendingBatchInputs.push_back(PendingInput{ copper, RK_FILE_COPPER });
             }
-            if (drillPth[0] != '\0') {
+            if (!drillPth.empty()) {
                 g_pendingBatchInputs.push_back(PendingInput{ drillPth, RK_FILE_DRILL });
             }
-            if (drillNpth[0] != '\0') {
+            if (!drillNpth.empty()) {
                 g_pendingBatchInputs.push_back(PendingInput{ drillNpth, RK_FILE_DRILL });
             }
-            if (edge[0] != '\0') {
+            if (!edge.empty()) {
                 g_pendingBatchInputs.push_back(PendingInput{ edge, RK_FILE_EDGE });
             }
 
@@ -1022,7 +1077,7 @@ static BOOL LoadInputsToDocument(NCVCHANDLE hDoc, const std::vector<PendingInput
     utf8Paths.reserve(inputs.size());
     for (size_t i = 0; i < inputs.size(); ++i) {
         std::string u8;
-        if (!ConvertAcpToUtf8(inputs[i].path.c_str(), u8)) {
+        if (!ConvertWideToUtf8(inputs[i].path.c_str(), u8)) {
             ::MessageBoxA(NCVC_GetMainWnd(), "ファイルパスの文字コード変換に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
             return FALSE;
         }
@@ -1043,13 +1098,14 @@ static BOOL LoadInputsToDocument(NCVCHANDLE hDoc, const std::vector<PendingInput
     char errBuf[512] = { 0 };
 
     if (!rk_load_inputs(rkInputs.data(), rkInputs.size(), &g_options, &doc, errBuf, sizeof(errBuf))) {
-        std::string errAcp;
-        const char* dispErr = "KiCad ファイルの読み込みに失敗しました。";
+        std::wstring errWide;
+        const wchar_t* dispErr = L"KiCad ファイルの読み込みに失敗しました。";
         if (errBuf[0] != '\0') {
-            ConvertUtf8ToAcp(errBuf, errAcp);
-            dispErr = errAcp.c_str();
+            if (ConvertUtf8ToWide(errBuf, errWide)) {
+                dispErr = errWide.c_str();
+            }
         }
-        ::MessageBoxA(NCVC_GetMainWnd(), dispErr, "ReadKiCad", MB_OK | MB_ICONSTOP);
+        ::MessageBoxW(NCVC_GetMainWnd(), dispErr, L"ReadKiCad", MB_OK | MB_ICONSTOP);
         return FALSE;
     }
 
@@ -1128,17 +1184,17 @@ static BOOL LoadInputsToDocument(NCVCHANDLE hDoc, const std::vector<PendingInput
     rk_free_document(&doc);
 
     if (bOk && g_autoExportNci && !inputs.empty()) {
-        std::string outDir = ExtractDirectoryPath(inputs[0].path);
+        std::wstring outDir = ExtractDirectoryPath(inputs[0].path);
         if (!outDir.empty()) {
-            std::string prefix;
-            std::string nclName = "pcb_layers.ncl";
+            std::wstring prefix;
+            std::wstring nclName = L"pcb_layers.ncl";
             if (g_prefixNciByBoard) {
                 prefix = ExtractBoardPrefix(inputs[0].path);
                 if (!prefix.empty()) {
-                    nclName = prefix + "_layers.ncl";
+                    nclName = prefix + L"_layers.ncl";
                 }
             }
-            ExportNciFilesToFolder(NCVC_GetMainWnd(), outDir.c_str(), nclName.c_str(), prefix.c_str(), uniqueLayers);
+            ExportNciFilesToFolder(NCVC_GetMainWnd(), outDir, nclName, prefix, uniqueLayers);
         }
     }
 
@@ -1221,7 +1277,10 @@ NCADDIN void ReadKiCad_Menu(void)
         return;
     }
 
-    std::string primaryFile = g_pendingBatchInputs[0].path;
+    std::string primaryFile;
+    if (!ConvertWideToAcp(g_pendingBatchInputs[0].path.c_str(), primaryFile)) {
+        primaryFile = "ReadKiCad";
+    }
     NCVC_CreateDXFDocument(primaryFile.c_str(), g_szBatchFunc);
     g_pendingBatchInputs.clear();
 }
@@ -1244,8 +1303,12 @@ NCADDIN BOOL ReadKiCad(NCVCHANDLE hDoc, LPCTSTR pszFile)
     if (!pszFile) {
         return FALSE;
     }
+    std::wstring widePath;
+    if (!ConvertAcpToWide(pszFile, widePath)) {
+        return FALSE;
+    }
     std::vector<PendingInput> inputs;
-    inputs.push_back(PendingInput{ pszFile, RK_FILE_AUTO });
+    inputs.push_back(PendingInput{ widePath, RK_FILE_AUTO });
     return LoadInputsToDocument(hDoc, inputs);
 }
 
@@ -1255,7 +1318,11 @@ NCADDIN BOOL ReadKiCad_Batch(NCVCHANDLE hDoc, LPCTSTR pszFile)
     std::vector<PendingInput> inputs = g_pendingBatchInputs;
     g_pendingBatchInputs.clear();
     if (inputs.empty() && pszFile) {
-        inputs.push_back(PendingInput{ pszFile, RK_FILE_AUTO });
+        std::wstring widePath;
+        if (!ConvertAcpToWide(pszFile, widePath)) {
+            return FALSE;
+        }
+        inputs.push_back(PendingInput{ widePath, RK_FILE_AUTO });
     }
     return LoadInputsToDocument(hDoc, inputs);
 }

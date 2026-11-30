@@ -1,11 +1,11 @@
-G04 Created by KiCad (PCBNEW 8.0.0) date 2026-01-01*
-%TF.GenerationSoftware,KiCad,Pcbnew,8.0.0*%
-%TF.CreationDate,2026-01-01T00:00:00+09:00*%
-%TF.ProjectId,sample,73616d706c65,rev?*%
+%TF.GenerationSoftware,KiCad,Pcbnew,8.0.3*%
+%TF.CreationDate,2026-11-30T21:47:52+09:00*%
+%TF.ProjectId,sample,73616d70-6c65-42e6-9b69-6361645f7063,rev?*%
 %TF.SameCoordinates,Original*%
 %TF.FileFunction,Profile,NP*%
 %FSLAX46Y46*%
 G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*
+G04 Created by KiCad (PCBNEW 8.0.3) date 2026-11-30 21:47:52*
 %MOMM*%
 %LPD*%
 G01*

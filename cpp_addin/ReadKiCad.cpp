@@ -376,6 +376,7 @@ static void UpdateEdgeControlsState(HWND hDlg)
 static void InitOptionControls(HWND hDlg)
 {
     HWND hCombo = ::GetDlgItem(hDlg, IDC_COMBO_MIRROR);
+    ::SendMessageA(hCombo, CB_RESETCONTENT, 0, 0);
     ::SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("なし"));
     ::SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("左右反転 (X反転 / 裏面)"));
     ::SendMessageA(hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("上下反転 (Y反転)"));
@@ -404,6 +405,7 @@ static void InitOptionControls(HWND hDlg)
     ::SetDlgItemTextA(hDlg, IDC_EDIT_SIMPLIFY, buf);
 
     HWND hEdgeMode = ::GetDlgItem(hDlg, IDC_COMBO_EDGE_MODE);
+    ::SendMessageA(hEdgeMode, CB_RESETCONTENT, 0, 0);
     ::SendMessageA(hEdgeMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("元図形のまま"));
     ::SendMessageA(hEdgeMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("線上カット"));
     ::SendMessageA(hEdgeMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("外側カット (基板寸法維持)"));
@@ -415,6 +417,7 @@ static void InitOptionControls(HWND hDlg)
     ::SendMessageA(hEdgeMode, CB_SETCURSEL, static_cast<WPARAM>(edgeSel), 0);
 
     HWND hEdgeGap = ::GetDlgItem(hDlg, IDC_COMBO_EDGE_GAP);
+    ::SendMessageA(hEdgeGap, CB_RESETCONTENT, 0, 0);
     ::SendMessageA(hEdgeGap, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("なし"));
     ::SendMessageA(hEdgeGap, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("上下 2箇所"));
     ::SendMessageA(hEdgeGap, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("左右 2箇所"));
@@ -1089,9 +1092,12 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 static bool ParsePresetInt(const std::string& val, int32_t& out)
 {
     if (val.empty()) return false;
+    errno = 0;
     char* end = nullptr;
     long v = std::strtol(val.c_str(), &end, 10);
-    if (end == val.c_str() || *end != '\0') return false;
+    if (errno == ERANGE || end == val.c_str() || *end != '\0' || v < INT32_MIN || v > INT32_MAX) {
+        return false;
+    }
     out = static_cast<int32_t>(v);
     return true;
 }
@@ -1235,6 +1241,7 @@ static void LoadPresetWithDialog(HWND hDlg)
     int32_t newAutoExport = g_autoExportNci;
     int32_t newPrefix = g_prefixNciByBoard;
     bool hasHeader = false;
+    bool hasVersion = false;
 
     size_t pos = 0;
     while (pos < content.size()) {
@@ -1265,6 +1272,7 @@ static void LoadPresetWithDialog(HWND hDlg)
                 ::MessageBoxA(hDlg, "未対応のプリセットバージョンです。", "ReadKiCad", MB_OK | MB_ICONSTOP);
                 return;
             }
+            hasVersion = true;
         } else if (key == "MirrorAxis") {
             if (!ParsePresetInt(val, iv) || iv < 0 || iv > 2) {
                 ::MessageBoxA(hDlg, "MirrorAxis の値が範囲外です (0〜2)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
@@ -1361,43 +1369,107 @@ static void LoadPresetWithDialog(HWND hDlg)
                 return;
             }
             newPrefix = iv;
-        } else if (key == "CutCuSpindle" && ParsePresetInt(val, iv) && iv > 0) {
+        } else if (key == "CutCuSpindle") {
+            if (!ParsePresetInt(val, iv) || iv <= 0) {
+                ::MessageBoxA(hDlg, "CutCuSpindle は 1 以上の整数である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.copper_spindle = iv;
-        } else if (key == "CutCuFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+        } else if (key == "CutCuFeed") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutCuFeed は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.copper_feed = dv;
-        } else if (key == "CutCuZFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+        } else if (key == "CutCuZFeed") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutCuZFeed は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.copper_zfeed = dv;
-        } else if (key == "CutCuR" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutCuR") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutCuR は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.copper_r = dv;
-        } else if (key == "CutCuZCut" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutCuZCut") {
+            if (!ParsePresetDouble(val, dv) || dv >= 0.0) {
+                ::MessageBoxA(hDlg, "CutCuZCut は 0 未満の数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.copper_zcut = dv;
-        } else if (key == "CutEdSpindle" && ParsePresetInt(val, iv) && iv > 0) {
+        } else if (key == "CutEdSpindle") {
+            if (!ParsePresetInt(val, iv) || iv <= 0) {
+                ::MessageBoxA(hDlg, "CutEdSpindle は 1 以上の整数である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.edge_spindle = iv;
-        } else if (key == "CutEdFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+        } else if (key == "CutEdFeed") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutEdFeed は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.edge_feed = dv;
-        } else if (key == "CutEdZFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+        } else if (key == "CutEdZFeed") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutEdZFeed は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.edge_zfeed = dv;
-        } else if (key == "CutEdR" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutEdR") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutEdR は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.edge_r = dv;
-        } else if (key == "CutEdDeepFinal" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutEdDeepFinal") {
+            if (!ParsePresetDouble(val, dv) || dv >= 0.0) {
+                ::MessageBoxA(hDlg, "CutEdDeepFinal は 0 未満の数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.edge_deep_final = dv;
-        } else if (key == "CutEdZStep" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutEdZStep") {
+            if (!ParsePresetDouble(val, dv) || dv >= 0.0) {
+                ::MessageBoxA(hDlg, "CutEdZStep は 0 未満の数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.edge_zstep = dv;
-        } else if (key == "CutDrSpindle" && ParsePresetInt(val, iv) && iv > 0) {
+        } else if (key == "CutDrSpindle") {
+            if (!ParsePresetInt(val, iv) || iv <= 0) {
+                ::MessageBoxA(hDlg, "CutDrSpindle は 1 以上の整数である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.drill_spindle = iv;
-        } else if (key == "CutDrFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+        } else if (key == "CutDrFeed") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutDrFeed は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.drill_feed = dv;
-        } else if (key == "CutDrR" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutDrR") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "CutDrR は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.drill_r = dv;
-        } else if (key == "CutDrZ" && ParsePresetDouble(val, dv)) {
+        } else if (key == "CutDrZ") {
+            if (!ParsePresetDouble(val, dv) || dv >= 0.0) {
+                ::MessageBoxA(hDlg, "CutDrZ は 0 未満の数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.drill_z = dv;
-        } else if (key == "CutDrCircle" && ParsePresetInt(val, iv) && (iv == 0 || iv == 1)) {
+        } else if (key == "CutDrCircle") {
+            if (!ParsePresetInt(val, iv) || (iv != 0 && iv != 1)) {
+                ::MessageBoxA(hDlg, "CutDrCircle の値が不正です (0 または 1)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
             newCut.drill_circle = iv;
         }
     }
 
-    if (!hasHeader) {
-        ::MessageBoxA(hDlg, "[ReadKiCadPreset] セクションが見つかりません。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+    if (!hasHeader || !hasVersion) {
+        ::MessageBoxA(hDlg, "[ReadKiCadPreset] セクションまたは Version=1 が見つかりません。", "ReadKiCad", MB_OK | MB_ICONSTOP);
         return;
     }
 
@@ -1411,9 +1483,17 @@ static void LoadPresetWithDialog(HWND hDlg)
 
 static INT_PTR CALLBACK OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    static RkOptions s_backupOptions;
+    static RkCuttingParams s_backupCutting;
+    static int32_t s_backupAutoExport = 0;
+    static int32_t s_backupPrefix = 0;
     UNREFERENCED_PARAMETER(lParam);
     switch (msg) {
     case WM_INITDIALOG:
+        s_backupOptions = g_options;
+        s_backupCutting = g_cuttingParams;
+        s_backupAutoExport = g_autoExportNci;
+        s_backupPrefix = g_prefixNciByBoard;
         InitOptionControls(hDlg);
         return TRUE;
 
@@ -1451,6 +1531,10 @@ static INT_PTR CALLBACK OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARA
             return TRUE;
 
         case IDCANCEL:
+            g_options = s_backupOptions;
+            g_cuttingParams = s_backupCutting;
+            g_autoExportNci = s_backupAutoExport;
+            g_prefixNciByBoard = s_backupPrefix;
             ::EndDialog(hDlg, IDCANCEL);
             return TRUE;
         }

@@ -1,6 +1,6 @@
 //! RS-274X ガーバーファイルパーサー
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
@@ -126,6 +126,9 @@ pub struct GerberParser {
 
     region_mode: bool,
     region_points: Vec<Point2>,
+
+    warnings: Vec<String>,
+    warned_commands: HashSet<String>,
 }
 
 impl GerberParser {
@@ -150,15 +153,24 @@ impl GerberParser {
             multi_quadrant: true,
             region_mode: false,
             region_points: Vec::new(),
+            warnings: Vec::new(),
+            warned_commands: HashSet::new(),
         }
     }
 
     pub fn parse_file<P: AsRef<Path>>(path: P) -> Result<Geometry, String> {
+        let (geometry, _) = Self::parse_file_with_warnings(path)?;
+        Ok(geometry)
+    }
+
+    pub fn parse_file_with_warnings<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Geometry, Vec<String>), String> {
         let bytes = fs::read(path.as_ref())
             .map_err(|e| format!("ファイルの読み込みに失敗しました: {}", e))?;
         let content = String::from_utf8_lossy(&bytes);
         let mut parser = Self::new();
-        parser.parse_checked(&content)
+        parser.parse_checked_with_warnings(&content)
     }
 
     pub fn parse(&mut self, content: &str) -> Geometry {
@@ -166,6 +178,14 @@ impl GerberParser {
     }
 
     pub fn parse_checked(&mut self, content: &str) -> Result<Geometry, String> {
+        let (geometry, _) = self.parse_checked_with_warnings(content)?;
+        Ok(geometry)
+    }
+
+    pub fn parse_checked_with_warnings(
+        &mut self,
+        content: &str,
+    ) -> Result<(Geometry, Vec<String>), String> {
         let commands = Self::split_commands_with_lines(content);
 
         for (line_no, cmd) in commands {
@@ -189,7 +209,10 @@ impl GerberParser {
             self.region_mode = false;
         }
 
-        Ok(std::mem::take(&mut self.geometry))
+        Ok((
+            std::mem::take(&mut self.geometry),
+            std::mem::take(&mut self.warnings),
+        ))
     }
 
     fn split_commands_with_lines(content: &str) -> Vec<(usize, String)> {
@@ -273,10 +296,50 @@ impl GerberParser {
                 self.parse_lp(s);
             } else if s.starts_with("ADD") {
                 self.parse_add(s, line_no)?;
+            } else if s.starts_with("TF")
+                || s.starts_with("TA")
+                || s.starts_with("TO")
+                || s.starts_with("TD")
+                || s.starts_with("IN")
+                || s.starts_with("LN")
+            {
+                // Gerber X2 属性や情報コメント系は無視して問題ない
+            } else if s == "LMN" {
+                // ミラーなし（デフォルト）
+            } else if let Some(rest) = s.strip_prefix("LR") {
+                if rest.trim().parse::<f64>().ok().map(|v| v.abs() < 1e-9) != Some(true) {
+                    self.push_warning("LR", line_no);
+                }
+            } else if let Some(rest) = s.strip_prefix("LS") {
+                if rest.trim().parse::<f64>().ok().map(|v| (v - 1.0).abs() < 1e-9) != Some(true) {
+                    self.push_warning("LS", line_no);
+                }
+            } else if let Some(rest) = s.strip_prefix("SR") {
+                if !rest.trim().is_empty() {
+                    self.push_warning("SR", line_no);
+                }
+            } else if let Some(rest) = s.strip_prefix("AB") {
+                if !rest.trim().is_empty() {
+                    self.push_warning("AB", line_no);
+                }
+            } else if matches!(s, "ASAXBY" | "IPPOS" | "MIA0B0" | "SFA1B1" | "IR0") {
+                // デフォルト状態の変換命令は無視して問題ない
+            } else {
+                let code: String = s.chars().take(2).collect();
+                let cmd_name = if code.is_empty() { s } else { code.as_str() };
+                self.push_warning(cmd_name, line_no);
             }
-            // TF, TA, TD, AS などは無視して問題ない
         }
         Ok(())
+    }
+
+    fn push_warning(&mut self, cmd: &str, line_no: usize) {
+        if self.warned_commands.insert(cmd.to_string()) {
+            self.warnings.push(format!(
+                "未対応の Gerber 拡張命令 {} を検出しました ({} 行目)。変換結果が不完全になる可能性があります。",
+                cmd, line_no
+            ));
+        }
     }
 
     fn parse_fs(&mut self, stmt: &str) {

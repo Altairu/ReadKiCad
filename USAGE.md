@@ -132,3 +132,18 @@ ReadKiCad が NCVC へ登録するレイヤ名と、自動生成される設定�
   * ReadKiCad 側で `ドリル穴を点データとして登録する` にチェックを入れて読み込むと、標準で穴加工サイクルとして処理されます。円データのまま穴加工したい場合は、`pcb_drill.nci` で `DrillCircle = 1` を有効にしてください。
 * G コード生成時にヘッダーやフッターが見つからないエラーが出る
   * 自動生成した `.nci` は NCVC 本体フォルダの `Header.txt` / `Footer.txt` を既定参照します。NCVC 本体フォルダにそれらが存在するか確認するか、NCVC の `F8` 設定画面から任意のヘッダーファイルを指定してください。
+
+## 開発者向け: パーサーのファジング (cargo-fuzz)
+
+Gerber / Excellon パーサーの堅牢性を検証するため、`rust_core/fuzz` に `cargo-fuzz` ターゲットを用意しています。Linux または WSL2 上で nightly ツールチェインを使用して実行してください。
+
+```bash
+cd rust_core
+cargo install cargo-fuzz
+cargo +nightly fuzz run fuzz_gerber tests/fixtures -- -max_total_time=60 -timeout=5
+cargo +nightly fuzz run fuzz_excellon tests/fixtures -- -max_total_time=60 -timeout=5
+```
+
+* `-max_total_time=60` で 1 ターゲットあたり 60 秒の時間制限を設定しています。
+* `-timeout=5` で単一入力のタイムアウトを 5 秒に制限し、無限ループや極端な処理時間を検出します。
+* `tests/fixtures` を初期コーパスとして渡すことで、KiCad 出力に近い入力から探索を開始できます。

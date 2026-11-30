@@ -71,6 +71,8 @@ pub struct RkOptions {
     pub edge_margin: f64,
     pub edge_gap_mode: i32,
     pub edge_gap_size: f64,
+    /// この径以上の丸穴をエンドミル加工へ振り分ける (0 以下で無効)
+    pub mill_hole_min_diameter: f64,
 }
 
 impl Default for RkOptions {
@@ -89,6 +91,7 @@ impl Default for RkOptions {
             edge_margin: 0.0,
             edge_gap_mode: RK_GAP_NONE,
             edge_gap_size: 2.0,
+            mill_hole_min_diameter: 0.0,
         }
     }
 }
@@ -352,6 +355,20 @@ fn convert_drill(drill: &DrillData, opts: &RkOptions, out: &mut Vec<RkPrimitive>
             continue;
         }
         let r = hole.diameter * 0.5;
+        // 大径穴は外形用エンドミルの内側オフセット円として Mill_Hole レイヤへ振り分ける
+        if opts.mill_hole_min_diameter > 1e-6 && hole.diameter >= opts.mill_hole_min_diameter {
+            let tool_dia = if opts.edge_tool_diameter > 1e-5 {
+                opts.edge_tool_diameter
+            } else {
+                1.0
+            };
+            let mill_r = r - tool_dia * 0.5;
+            if mill_r > 1e-6 {
+                bounds.expand_circle(hole.position, r);
+                out.push(make_circle("Mill_Hole", hole.position.x, hole.position.y, mill_r));
+                continue;
+            }
+        }
         let layer = format!("Drill_D{:.2}", hole.diameter);
         bounds.expand_circle(hole.position, r);
         if opts.drill_as_points != 0 {
@@ -1900,6 +1917,62 @@ M30
         assert_eq!(layers(&edge), vec!["Edge_Cuts"]);
         // 属性なしは従来どおり Copper へフォールバックする
         assert_eq!(layers(&plain), vec!["Copper"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mill_large_holes_routed_to_end_mill() {
+        let dir = std::env::temp_dir().join("readkicad_issue10_mill_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let drl = dir.join("holes.drl");
+        std::fs::write(
+            &drl,
+            "M48\nMETRIC,TZ\nT1C0.800\nT2C3.200\n%\nT1\nX5.0Y5.0\nT2\nX20.0Y5.0\nM30\n",
+        )
+        .unwrap();
+
+        let layer_of = |pr: &RkPrimitive| -> String {
+            let end = pr.layer.iter().position(|&c| c == 0).unwrap_or(64);
+            let bytes: Vec<u8> = pr.layer[..end].iter().map(|&c| c as u8).collect();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        // 無効時 (既定) は全てドリル扱い
+        let doc = load_kicad_files(&[drl.as_path()], &RkOptions::default()).unwrap();
+        assert!(doc.primitives.iter().all(|p| layer_of(p).starts_with("Drill_")));
+
+        // しきい値 1.5mm、外形ツール径 1.0mm: 3.2mm 穴は半径 1.1mm の円になる
+        let mut opts = RkOptions::default();
+        opts.mill_hole_min_diameter = 1.5;
+        opts.edge_tool_diameter = 1.0;
+        let doc = load_kicad_files(&[drl.as_path()], &opts).unwrap();
+        let mill: Vec<_> = doc.primitives.iter().filter(|p| layer_of(p) == "Mill_Hole").collect();
+        assert_eq!(mill.len(), 1);
+        assert!((mill[0].r - 1.1).abs() < 1e-6);
+        assert!((mill[0].x1 - 20.0).abs() < 1e-6);
+        assert_eq!(
+            doc.primitives.iter().filter(|p| layer_of(p) == "Drill_D0.80").count(),
+            1
+        );
+
+        // ツールが穴より大きい場合はドリル扱いに戻す
+        opts.edge_tool_diameter = 4.0;
+        let doc = load_kicad_files(&[drl.as_path()], &opts).unwrap();
+        assert!(doc.primitives.iter().all(|p| layer_of(p) != "Mill_Hole"));
+
+        // .ncl は外形用 nci を使い、外形より前 (ドリル・長穴の後) に並ぶ
+        let layers = sort_and_dedup_layers(&[
+            "Edge_Cuts".to_string(),
+            "Mill_Hole".to_string(),
+            "Slot_D1.00".to_string(),
+            "Drill_D0.80".to_string(),
+        ]);
+        assert_eq!(layers, vec!["Drill_D0.80", "Slot_D1.00", "Mill_Hole", "Edge_Cuts"]);
+        let ncl = render_layers_ncl(&layers, &RkCuttingParams::default());
+        let line = ncl.lines().find(|l| l.starts_with("Mill_Hole")).unwrap();
+        assert!(line.contains("_edge.nci"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

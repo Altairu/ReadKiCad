@@ -239,6 +239,8 @@ fn parse_diameter_suffix(layer: &str, prefix: &str) -> f64 {
 fn layer_sort_key(layer: &str) -> (u8, f64) {
     if layer == "Edge_Cuts" {
         (3, 0.0)
+    } else if layer == "Mill_Hole" {
+        (2, f64::INFINITY)
     } else if layer.starts_with("Slot_") {
         (2, parse_diameter_suffix(layer, "Slot_D"))
     } else if layer.starts_with("Drill_") {
@@ -301,7 +303,7 @@ pub fn render_layers_ncl_with_prefix(
 
     for (idx, layer) in target_layers.iter().enumerate() {
         let (nci_file, forced_z, drill_z_flag) =
-            if layer == "Edge_Cuts" || layer.starts_with("Slot_") {
+            if layer == "Edge_Cuts" || layer == "Mill_Hole" || layer.starts_with("Slot_") {
                 (format!(".\\{}_edge.nci", base_prefix), params.edge_deep_final, 0)
             } else if layer.starts_with("Drill_") {
                 (format!(".\\{}_drill.nci", base_prefix), params.drill_z, 1)

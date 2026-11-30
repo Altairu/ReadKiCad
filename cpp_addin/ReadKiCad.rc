@@ -95,6 +95,7 @@ BEGIN
 
     CONTROL         "読み込み時に基板フォルダへ .nci / .ncl を自動出力する",IDC_CHK_AUTO_EXPORT_NCI,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,10,310,216,10
     PUSHBUTTON      "切削条件設定 (.nci)...",IDC_BTN_CUTTING_PARAMS,7,329,96,15
+    PUSHBUTTON      "ﾌﾟﾚﾋﾞｭｰ・検証...",IDC_BTN_PREVIEW,108,329,82,15
     DEFPUSHBUTTON   "開く",IDOK,208,330,52,14
     PUSHBUTTON      "キャンセル",IDCANCEL,267,330,52,14
 END

@@ -1996,6 +1996,39 @@ M30
     }
 
     #[test]
+    fn test_gerber_noncircular_aperture_line_and_arc_sweep() {
+        let gerber = r#"
+%FSLAX46Y46*%
+%MOMM*%
+%AMBAR*21,1,2.0,0.5,0,0,0*%
+%ADD10O,2.0X1.0*%
+%ADD11P,2.0X6X0*%
+%ADD12BAR*%
+%ADD13R,2.0X1.0*%
+D10*
+X0Y0D02*
+X10000000Y0D01*
+D11*
+X0Y5000000D02*
+X10000000Y5000000D01*
+D12*
+X0Y10000000D02*
+X10000000Y10000000D01*
+D13*
+G75*
+G03*
+X10000000Y0D02*
+X0Y10000000I-10000000J0D01*
+M02*
+"#;
+        let geom = GerberParser::new().parse_checked(gerber).unwrap();
+        // 長円・多角形・マクロの線描画と矩形の円弧描画がすべてポリゴン掃引として生成される
+        assert!(geom.segments.is_empty());
+        assert!(geom.arcs.is_empty());
+        assert!(geom.polygons.len() >= 7);
+    }
+
+    #[test]
     fn test_parse_gbrjob_extracts_files_and_thickness() {
         let json = r#"{
   "Header": { "GenerationSoftware": { "Vendor": "KiCad" } },

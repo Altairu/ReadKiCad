@@ -1109,6 +1109,11 @@ static BOOL LoadInputsToDocument(NCVCHANDLE hDoc, const std::vector<PendingInput
         return FALSE;
     }
 
+    std::wstring warningsWide;
+    if (doc.warnings_utf8 != nullptr && doc.warnings_utf8[0] != '\0') {
+        ConvertUtf8ToWide(doc.warnings_utf8, warningsWide);
+    }
+
     BOOL bOk = TRUE;
     if (doc.count > 0) {
         NCVC_MainfrmProgressRange(0, static_cast<int>(doc.count));
@@ -1200,6 +1205,8 @@ static BOOL LoadInputsToDocument(NCVCHANDLE hDoc, const std::vector<PendingInput
 
     if (!bOk) {
         ::MessageBoxA(NCVC_GetMainWnd(), "NCVC への図形データ登録に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+    } else if (!warningsWide.empty()) {
+        ::MessageBoxW(NCVC_GetMainWnd(), warningsWide.c_str(), L"ReadKiCad - 警告", MB_OK | MB_ICONWARNING);
     }
     return bOk;
 }

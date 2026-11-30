@@ -2,7 +2,7 @@
 
 pub mod core;
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -125,6 +125,7 @@ pub struct RkDocument {
     pub origin_x: f64,
     pub origin_y: f64,
     pub has_origin: i32,
+    pub warnings_utf8: *mut c_char,
 }
 
 pub struct ConvertedDoc {
@@ -132,6 +133,7 @@ pub struct ConvertedDoc {
     pub origin_x: f64,
     pub origin_y: f64,
     pub has_origin: bool,
+    pub warnings: Vec<String>,
 }
 
 /// レイヤ名を固定長 64 バイトの C 文字列配列へ格納する
@@ -438,9 +440,14 @@ pub fn load_kicad_inputs(inputs: &[InputFileSpec], opts: &RkOptions) -> Result<C
     let mut parsed_items = Vec::with_capacity(inputs.len());
     let mut edge_bounds = Bounds::empty();
     let mut total_bounds = Bounds::empty();
+    let mut warnings = Vec::new();
 
     for spec in inputs {
         let path = spec.path;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
         let ext_lower = path
             .extension()
             .and_then(|s| s.to_str())
@@ -454,14 +461,20 @@ pub fn load_kicad_inputs(inputs: &[InputFileSpec], opts: &RkOptions) -> Result<C
                 parsed_items.push(ParsedInput::Drill(drill));
             }
             RK_FILE_EDGE => {
-                let geometry = GerberParser::parse_file(path)?;
+                let (geometry, file_warnings) = GerberParser::parse_file_with_warnings(path)?;
+                for w in file_warnings {
+                    warnings.push(format!("[{}] {}", file_name, w));
+                }
                 let b = geometry.bounds();
                 total_bounds.merge(&b);
                 edge_bounds.merge(&b);
                 parsed_items.push(ParsedInput::Edge(geometry));
             }
             RK_FILE_COPPER => {
-                let geometry = GerberParser::parse_file(path)?;
+                let (geometry, file_warnings) = GerberParser::parse_file_with_warnings(path)?;
+                for w in file_warnings {
+                    warnings.push(format!("[{}] {}", file_name, w));
+                }
                 let b = geometry.bounds();
                 total_bounds.merge(&b);
                 let layer = infer_copper_layer_name(path);
@@ -473,7 +486,10 @@ pub fn load_kicad_inputs(inputs: &[InputFileSpec], opts: &RkOptions) -> Result<C
                     total_bounds.merge(&drill.bounds());
                     parsed_items.push(ParsedInput::Drill(drill));
                 } else {
-                    let geometry = GerberParser::parse_file(path)?;
+                    let (geometry, file_warnings) = GerberParser::parse_file_with_warnings(path)?;
+                    for w in file_warnings {
+                        warnings.push(format!("[{}] {}", file_name, w));
+                    }
                     let b = geometry.bounds();
                     total_bounds.merge(&b);
                     if is_edge_cuts_file(path) {
@@ -600,6 +616,7 @@ pub fn load_kicad_inputs(inputs: &[InputFileSpec], opts: &RkOptions) -> Result<C
         origin_x,
         origin_y,
         has_origin: true,
+        warnings,
     })
 }
 
@@ -646,6 +663,16 @@ unsafe fn finish_doc_result(
             let capacity = doc.primitives.capacity();
             std::mem::forget(doc.primitives);
 
+            let warnings_utf8 = if doc.warnings.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                let joined = doc.warnings.join("\n").replace('\0', "");
+                match CString::new(joined) {
+                    Ok(cs) => cs.into_raw(),
+                    Err(_) => std::ptr::null_mut(),
+                }
+            };
+
             *out_doc = RkDocument {
                 primitives: ptr,
                 count,
@@ -653,6 +680,7 @@ unsafe fn finish_doc_result(
                 origin_x: doc.origin_x,
                 origin_y: doc.origin_y,
                 has_origin: if doc.has_origin { 1 } else { 0 },
+                warnings_utf8,
             };
             1
         }
@@ -685,6 +713,7 @@ pub unsafe extern "C" fn rk_load_inputs(
         origin_x: 0.0,
         origin_y: 0.0,
         has_origin: 0,
+        warnings_utf8: std::ptr::null_mut(),
     };
 
     let opts = if options.is_null() {
@@ -791,9 +820,13 @@ pub unsafe extern "C" fn rk_free_document(doc: *mut RkDocument) {
     if !d.primitives.is_null() && d.capacity > 0 {
         drop(Vec::from_raw_parts(d.primitives, d.count, d.capacity));
     }
+    if !d.warnings_utf8.is_null() {
+        drop(CString::from_raw(d.warnings_utf8));
+    }
     d.primitives = std::ptr::null_mut();
     d.count = 0;
     d.capacity = 0;
+    d.warnings_utf8 = std::ptr::null_mut();
 }
 
 /// 切削条件テンプレート (.nci) およびレイヤ対応表 (.ncl) をプレフィックス付きで指定フォルダへ書き出す
@@ -1128,6 +1161,7 @@ M30
             origin_x: 0.0,
             origin_y: 0.0,
             has_origin: 0,
+            warnings_utf8: std::ptr::null_mut(),
         };
         let mut err = [0 as c_char; 512];
         let ok1 = unsafe {
@@ -1155,6 +1189,7 @@ M30
             origin_x: 0.0,
             origin_y: 0.0,
             has_origin: 0,
+            warnings_utf8: std::ptr::null_mut(),
         };
         let ok2 = unsafe {
             rk_load_files(
@@ -1773,5 +1808,114 @@ M30
         assert!((slot_data.slots[0].start.y - 20.0).abs() < 1e-4);
         assert!((slot_data.slots[0].end.x - 15.0).abs() < 1e-4);
         assert!((slot_data.slots[0].end.y - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_gerber_supported_commands_emit_no_warnings() {
+        let gerber = r#"
+%TF.GenerationSoftware,KiCad,Pcbnew,8.0*%
+%FSLAX46Y46*%
+%MOMM*%
+%TA.AperFunction,Conductor*%
+%AMROUNDRECT*1,1,0.5,0,0,0*%
+%ADD10C,0.5*%
+%LPD*%
+%LMN*%
+%LR0.0*%
+%LS1.0*%
+%SR*%
+%AB*%
+D10*
+X0Y0D02*
+X10000000Y0D01*
+%TD*%
+M02*
+"#;
+        let (geom, warnings) = GerberParser::new().parse_checked_with_warnings(gerber).unwrap();
+        assert!(warnings.is_empty(), "期待しない警告: {:?}", warnings);
+        assert_eq!(geom.segments.len(), 1);
+    }
+
+    #[test]
+    fn test_gerber_unsupported_commands_emit_warnings() {
+        let gerber = r#"
+%FSLAX46Y46*%
+%MOMM*%
+%SRX2Y2I5.0J5.0*%
+%AB12*%
+%LMX*%
+%LR90*%
+%LS2.0*%
+%ZZFOO*%
+%ADD10C,0.5*%
+D10*
+X0Y0D02*
+X10000000Y0D01*
+M02*
+"#;
+        let (_geom, warnings) = GerberParser::new().parse_checked_with_warnings(gerber).unwrap();
+        let joined = warnings.join("\n");
+        for cmd in ["SR", "AB", "LM", "LR", "LS", "ZZ"] {
+            assert!(
+                joined.contains(cmd),
+                "警告に命令 {} が含まれていません: {}",
+                cmd,
+                joined
+            );
+        }
+    }
+
+    #[test]
+    fn test_load_kicad_inputs_and_ffi_warnings() {
+        let dir = std::env::temp_dir().join("readkicad_issue6_warn_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gbr_path = dir.join("sample_warn-F_Cu.gbr");
+        std::fs::write(
+            &gbr_path,
+            "%FSLAX46Y46*%\n%MOMM*%\n%SRX2Y1I5.0J0*%\n%ADD10C,0.5*%\nD10*\nX0Y0D02*\nX10000000Y0D01*\nM02*\n",
+        )
+        .unwrap();
+
+        let opts = RkOptions::default();
+        let doc = load_kicad_files(&[gbr_path.as_path()], &opts).unwrap();
+        assert_eq!(doc.warnings.len(), 1);
+        assert!(doc.warnings[0].contains("sample_warn-F_Cu.gbr"));
+        assert!(doc.warnings[0].contains("SR"));
+
+        let c_path = CString::new(gbr_path.to_str().unwrap()).unwrap();
+        let input = RkInputFile {
+            path_utf8: c_path.as_ptr(),
+            kind: RK_FILE_COPPER,
+        };
+        let mut rk_doc = RkDocument {
+            primitives: std::ptr::null_mut(),
+            count: 0,
+            capacity: 0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            has_origin: 0,
+            warnings_utf8: std::ptr::null_mut(),
+        };
+        let mut err_buf = [0 as c_char; 256];
+        let ok = unsafe {
+            rk_load_inputs(
+                &input,
+                1,
+                &opts,
+                &mut rk_doc,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(ok, 1);
+        assert!(!rk_doc.warnings_utf8.is_null());
+        let warn_str = unsafe { CStr::from_ptr(rk_doc.warnings_utf8) }.to_str().unwrap();
+        assert!(warn_str.contains("sample_warn-F_Cu.gbr"));
+        assert!(warn_str.contains("SR"));
+        unsafe { rk_free_document(&mut rk_doc) };
+        assert!(rk_doc.warnings_utf8.is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

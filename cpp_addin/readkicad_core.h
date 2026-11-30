@@ -90,6 +90,7 @@ typedef struct RkDocument {
     double origin_x;
     double origin_y;
     int32_t has_origin;
+    char* warnings_utf8;
 } RkDocument;
 
 RkOptions rk_default_options(void);

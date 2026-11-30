@@ -978,6 +978,123 @@ static void BrowseFileToEdit(HWND hDlg, int editId, const wchar_t* filter, const
     }
 }
 
+static void PreviewBatchInputs(HWND hDlg)
+{
+    std::wstring copper = GetDialogText(hDlg, IDC_EDIT_COPPER);
+    std::wstring edge = GetDialogText(hDlg, IDC_EDIT_EDGE);
+    std::wstring drillPth = GetDialogText(hDlg, IDC_EDIT_DRILL);
+    std::wstring drillNpth = GetDialogText(hDlg, IDC_EDIT_DRILL_NPTH);
+
+    if (copper.empty() && edge.empty() && drillPth.empty() && drillNpth.empty()) {
+        ::MessageBoxA(hDlg, "少なくとも1つのファイルを選択してください。", "ReadKiCad - プレビュー", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (!ApplyOptionControls(hDlg)) {
+        return;
+    }
+
+    std::vector<std::wstring> paths;
+    std::vector<int32_t> kinds;
+    if (!copper.empty()) { paths.push_back(copper); kinds.push_back(RK_FILE_COPPER); }
+    if (!edge.empty()) { paths.push_back(edge); kinds.push_back(RK_FILE_EDGE); }
+    if (!drillPth.empty()) { paths.push_back(drillPth); kinds.push_back(RK_FILE_DRILL); }
+    if (!drillNpth.empty()) { paths.push_back(drillNpth); kinds.push_back(RK_FILE_DRILL); }
+
+    std::vector<std::string> utf8Paths;
+    utf8Paths.reserve(paths.size());
+    for (const auto& p : paths) {
+        std::string u8;
+        if (!ConvertWideToUtf8(p.c_str(), u8)) {
+            ::MessageBoxA(hDlg, "ファイルパスの文字コード変換に失敗しました。", "ReadKiCad - プレビュー", MB_OK | MB_ICONSTOP);
+            return;
+        }
+        utf8Paths.push_back(u8);
+    }
+
+    std::vector<RkInputFile> rkInputs;
+    rkInputs.reserve(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        RkInputFile item;
+        item.path_utf8 = utf8Paths[i].c_str();
+        item.kind = kinds[i];
+        rkInputs.push_back(item);
+    }
+
+    RkDocument doc;
+    ::ZeroMemory(&doc, sizeof(doc));
+    char errBuf[512] = { 0 };
+    if (!rk_load_inputs(rkInputs.data(), rkInputs.size(), &g_options, &doc, errBuf, sizeof(errBuf))) {
+        std::wstring errWide;
+        const wchar_t* dispErr = L"KiCad ファイルの検証に失敗しました。";
+        if (errBuf[0] != '\0' && ConvertUtf8ToWide(errBuf, errWide)) {
+            dispErr = errWide.c_str();
+        }
+        ::MessageBoxW(hDlg, dispErr, L"ReadKiCad - プレビュー", MB_OK | MB_ICONSTOP);
+        return;
+    }
+
+    std::vector<std::string> layers;
+    std::vector<size_t> counts;
+    bool hasEdge = false;
+    for (size_t i = 0; i < doc.count; ++i) {
+        std::string lname(doc.primitives[i].layer);
+        if (lname == "Edge_Cuts") {
+            hasEdge = true;
+        }
+        bool found = false;
+        for (size_t j = 0; j < layers.size(); ++j) {
+            if (layers[j] == lname) {
+                counts[j]++;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            layers.push_back(lname);
+            counts.push_back(1);
+        }
+    }
+
+    std::wstring warningsWide;
+    if (doc.warnings_utf8 != nullptr && doc.warnings_utf8[0] != '\0') {
+        ConvertUtf8ToWide(doc.warnings_utf8, warningsWide);
+    }
+
+    std::wstring msg = L"【変換プレビュー・検証結果】\n";
+    wchar_t lineBuf[256];
+    ::swprintf_s(lineBuf, L"総プリミティブ数: %zu\n", doc.count);
+    msg += lineBuf;
+    if (doc.has_origin) {
+        ::swprintf_s(lineBuf, L"原点: (%.3f, %.3f) mm\n", doc.origin_x, doc.origin_y);
+        msg += lineBuf;
+    }
+    msg += L"\n対象レイヤ:\n";
+    for (size_t i = 0; i < layers.size(); ++i) {
+        std::wstring wl;
+        ConvertUtf8ToWide(layers[i].c_str(), wl);
+        ::swprintf_s(lineBuf, L"  - %s (%zu 要素)\n", wl.c_str(), counts[i]);
+        msg += lineBuf;
+    }
+
+    bool hasWarn = false;
+    if (!hasEdge) {
+        hasWarn = true;
+        msg += L"\n[注意] 外形 (Edge_Cuts) が検出されませんでした。\n";
+    }
+    if (!warningsWide.empty()) {
+        hasWarn = true;
+        msg += L"\n[警告]\n" + warningsWide + L"\n";
+    }
+
+    rk_free_document(&doc);
+    ::MessageBoxW(
+        hDlg,
+        msg.c_str(),
+        L"ReadKiCad - プレビュー",
+        MB_OK | (hasWarn ? MB_ICONWARNING : MB_ICONINFORMATION)
+    );
+}
+
 static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     UNREFERENCED_PARAMETER(lParam);
@@ -1037,6 +1154,10 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 
         case IDC_BTN_CUTTING_PARAMS:
             ::DialogBoxParamA(g_hModule, MAKEINTRESOURCEA(IDD_CUTTING_PARAMS), hDlg, CuttingDlgProc, 0);
+            return TRUE;
+
+        case IDC_BTN_PREVIEW:
+            PreviewBatchInputs(hDlg);
             return TRUE;
 
         case IDC_BTN_PRESET_SAVE:
@@ -1512,6 +1633,10 @@ static INT_PTR CALLBACK OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARA
 
         case IDC_BTN_CUTTING_PARAMS:
             ::DialogBoxParamA(g_hModule, MAKEINTRESOURCEA(IDD_CUTTING_PARAMS), hDlg, CuttingDlgProc, 0);
+            return TRUE;
+
+        case IDC_BTN_PREVIEW:
+            PreviewBatchInputs(hDlg);
             return TRUE;
 
         case IDC_BTN_PRESET_SAVE:

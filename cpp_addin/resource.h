@@ -59,3 +59,4 @@
 #define IDC_EDIT_MILL_HOLE_DIA  1049
 #define IDC_BTN_PRESET_SAVE     1050
 #define IDC_BTN_PRESET_LOAD     1051
+#define IDC_BTN_PREVIEW         1052

@@ -37,6 +37,8 @@ struct PendingInput {
 static HMODULE g_hModule = NULL;
 static RkOptions g_options;
 static RkCuttingParams g_cuttingParams;
+static void SavePresetWithDialog(HWND hDlg);
+static void LoadPresetWithDialog(HWND hDlg);
 static int32_t g_autoExportNci = 0;
 static int32_t g_prefixNciByBoard = 0;
 static std::vector<PendingInput> g_pendingBatchInputs;
@@ -995,6 +997,14 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
             ::DialogBoxParamA(g_hModule, MAKEINTRESOURCEA(IDD_CUTTING_PARAMS), hDlg, CuttingDlgProc, 0);
             return TRUE;
 
+        case IDC_BTN_PRESET_SAVE:
+            SavePresetWithDialog(hDlg);
+            return TRUE;
+
+        case IDC_BTN_PRESET_LOAD:
+            LoadPresetWithDialog(hDlg);
+            return TRUE;
+
         case IDOK: {
             std::wstring copper = GetDialogText(hDlg, IDC_EDIT_COPPER);
             std::wstring edge = GetDialogText(hDlg, IDC_EDIT_EDGE);
@@ -1037,6 +1047,329 @@ static INT_PTR CALLBACK ImportDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
     return FALSE;
 }
 
+static bool ParsePresetInt(const std::string& val, int32_t& out)
+{
+    if (val.empty()) return false;
+    char* end = nullptr;
+    long v = std::strtol(val.c_str(), &end, 10);
+    if (end == val.c_str() || *end != '\0') return false;
+    out = static_cast<int32_t>(v);
+    return true;
+}
+
+static bool ParsePresetDouble(const std::string& val, double& out)
+{
+    if (val.empty()) return false;
+    char* end = nullptr;
+    double v = std::strtod(val.c_str(), &end);
+    if (end == val.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+static void SavePresetWithDialog(HWND hDlg)
+{
+    if (!ApplyOptionControls(hDlg)) {
+        return;
+    }
+    wchar_t fileBuf[MAX_PATH] = L"ReadKiCad_preset.rkpreset";
+    OPENFILENAMEW ofn;
+    ::ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hDlg;
+    ofn.lpstrFilter = L"ReadKiCad プリセット (*.rkpreset)\0*.rkpreset\0すべてのファイル (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"rkpreset";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!::GetSaveFileNameW(&ofn)) {
+        return;
+    }
+
+    char buf[4096];
+    int len = ::snprintf(
+        buf, sizeof(buf),
+        "[ReadKiCadPreset]\r\n"
+        "Version=1\r\n"
+        "MirrorAxis=%d\r\n"
+        "IsolationEnabled=%d\r\n"
+        "ToolDiameter=%.6g\r\n"
+        "IsolationPasses=%d\r\n"
+        "IsolationOverlap=%.6g\r\n"
+        "SimplifyTolerance=%.6g\r\n"
+        "DrillAsPoints=%d\r\n"
+        "AutoOrigin=%d\r\n"
+        "EdgeCutMode=%d\r\n"
+        "EdgeToolDiameter=%.6g\r\n"
+        "EdgeMargin=%.6g\r\n"
+        "EdgeGapMode=%d\r\n"
+        "EdgeGapSize=%.6g\r\n"
+        "MillHoleMinDiameter=%.6g\r\n"
+        "AutoExportNci=%d\r\n"
+        "PrefixNciByBoard=%d\r\n"
+        "CutCuSpindle=%d\r\n"
+        "CutCuFeed=%.6g\r\n"
+        "CutCuZFeed=%.6g\r\n"
+        "CutCuR=%.6g\r\n"
+        "CutCuZCut=%.6g\r\n"
+        "CutEdSpindle=%d\r\n"
+        "CutEdFeed=%.6g\r\n"
+        "CutEdZFeed=%.6g\r\n"
+        "CutEdR=%.6g\r\n"
+        "CutEdDeepFinal=%.6g\r\n"
+        "CutEdZStep=%.6g\r\n"
+        "CutDrSpindle=%d\r\n"
+        "CutDrFeed=%.6g\r\n"
+        "CutDrR=%.6g\r\n"
+        "CutDrZ=%.6g\r\n"
+        "CutDrCircle=%d\r\n",
+        g_options.mirror_axis, g_options.isolation_enabled, g_options.tool_diameter,
+        g_options.isolation_passes, g_options.isolation_overlap, g_options.simplify_tolerance,
+        g_options.drill_as_points, g_options.auto_origin, g_options.edge_cut_mode,
+        g_options.edge_tool_diameter, g_options.edge_margin, g_options.edge_gap_mode,
+        g_options.edge_gap_size, g_options.mill_hole_min_diameter,
+        g_autoExportNci, g_prefixNciByBoard,
+        g_cuttingParams.copper_spindle, g_cuttingParams.copper_feed, g_cuttingParams.copper_zfeed,
+        g_cuttingParams.copper_r, g_cuttingParams.copper_zcut,
+        g_cuttingParams.edge_spindle, g_cuttingParams.edge_feed, g_cuttingParams.edge_zfeed,
+        g_cuttingParams.edge_r, g_cuttingParams.edge_deep_final, g_cuttingParams.edge_zstep,
+        g_cuttingParams.drill_spindle, g_cuttingParams.drill_feed, g_cuttingParams.drill_r,
+        g_cuttingParams.drill_z, g_cuttingParams.drill_circle
+    );
+    if (len <= 0 || len >= static_cast<int>(sizeof(buf))) {
+        ::MessageBoxA(hDlg, "プリセットの生成に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+
+    HANDLE hFile = ::CreateFileW(fileBuf, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        ::MessageBoxA(hDlg, "プリセットファイルの作成に失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+    DWORD written = 0;
+    BOOL ok = ::WriteFile(hFile, buf, static_cast<DWORD>(len), &written, nullptr);
+    ::CloseHandle(hFile);
+    if (!ok || written != static_cast<DWORD>(len)) {
+        ::MessageBoxA(hDlg, "プリセットファイルの書き込みに失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+    ::MessageBoxA(hDlg, "プリセットを保存しました。", "ReadKiCad", MB_OK | MB_ICONINFORMATION);
+}
+
+static void LoadPresetWithDialog(HWND hDlg)
+{
+    wchar_t fileBuf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    ::ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hDlg;
+    ofn.lpstrFilter = L"ReadKiCad プリセット (*.rkpreset)\0*.rkpreset\0すべてのファイル (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!::GetOpenFileNameW(&ofn)) {
+        return;
+    }
+
+    HANDLE hFile = ::CreateFileW(fileBuf, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        ::MessageBoxA(hDlg, "プリセットファイルを開けませんでした。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+    DWORD fileSize = ::GetFileSize(hFile, nullptr);
+    if (fileSize == INVALID_FILE_SIZE || fileSize == 0 || fileSize > 65536) {
+        ::CloseHandle(hFile);
+        ::MessageBoxA(hDlg, "プリセットファイルのサイズが不正です。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+    std::string content(fileSize, '\0');
+    DWORD readBytes = 0;
+    BOOL ok = ::ReadFile(hFile, &content[0], fileSize, &readBytes, nullptr);
+    ::CloseHandle(hFile);
+    if (!ok || readBytes != fileSize) {
+        ::MessageBoxA(hDlg, "プリセットファイルの読み込みに失敗しました。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+
+    RkOptions newOpts = g_options;
+    RkCuttingParams newCut = g_cuttingParams;
+    int32_t newAutoExport = g_autoExportNci;
+    int32_t newPrefix = g_prefixNciByBoard;
+    bool hasHeader = false;
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t next = content.find('\n', pos);
+        std::string line = (next == std::string::npos) ? content.substr(pos) : content.substr(pos, next - pos);
+        pos = (next == std::string::npos) ? content.size() : next + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t start = 0;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) start++;
+        line = line.substr(start);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line == "[ReadKiCadPreset]") {
+            hasHeader = true;
+            continue;
+        }
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            ::MessageBoxA(hDlg, "プリセットの書式が不正です ('=' が見つかりません)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+            return;
+        }
+        std::string key = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+        int32_t iv = 0;
+        double dv = 0.0;
+
+        if (key == "Version") {
+            if (!ParsePresetInt(val, iv) || iv != 1) {
+                ::MessageBoxA(hDlg, "未対応のプリセットバージョンです。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+        } else if (key == "MirrorAxis") {
+            if (!ParsePresetInt(val, iv) || iv < 0 || iv > 2) {
+                ::MessageBoxA(hDlg, "MirrorAxis の値が範囲外です (0〜2)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.mirror_axis = iv;
+        } else if (key == "IsolationEnabled") {
+            if (!ParsePresetInt(val, iv) || (iv != 0 && iv != 1)) {
+                ::MessageBoxA(hDlg, "IsolationEnabled の値が不正です (0 または 1)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.isolation_enabled = iv;
+        } else if (key == "ToolDiameter") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "ToolDiameter は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.tool_diameter = dv;
+        } else if (key == "IsolationPasses") {
+            if (!ParsePresetInt(val, iv) || iv < 1) {
+                ::MessageBoxA(hDlg, "IsolationPasses は 1 以上の整数である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.isolation_passes = iv;
+        } else if (key == "IsolationOverlap") {
+            if (!ParsePresetDouble(val, dv) || dv < 0.0 || dv > 0.8) {
+                ::MessageBoxA(hDlg, "IsolationOverlap は 0.0〜0.8 の範囲である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.isolation_overlap = dv;
+        } else if (key == "SimplifyTolerance") {
+            if (!ParsePresetDouble(val, dv) || dv < 0.0) {
+                ::MessageBoxA(hDlg, "SimplifyTolerance は 0 以上である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.simplify_tolerance = dv;
+        } else if (key == "DrillAsPoints") {
+            if (!ParsePresetInt(val, iv) || (iv != 0 && iv != 1)) {
+                ::MessageBoxA(hDlg, "DrillAsPoints の値が不正です (0 または 1)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.drill_as_points = iv;
+        } else if (key == "AutoOrigin") {
+            if (!ParsePresetInt(val, iv) || (iv != 0 && iv != 1)) {
+                ::MessageBoxA(hDlg, "AutoOrigin の値が不正です (0 または 1)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.auto_origin = iv;
+        } else if (key == "EdgeCutMode") {
+            if (!ParsePresetInt(val, iv) || iv < 0 || iv > 3) {
+                ::MessageBoxA(hDlg, "EdgeCutMode の値が範囲外です (0〜3)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.edge_cut_mode = iv;
+        } else if (key == "EdgeToolDiameter") {
+            if (!ParsePresetDouble(val, dv) || dv <= 0.0) {
+                ::MessageBoxA(hDlg, "EdgeToolDiameter は 0 より大きい数値である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.edge_tool_diameter = dv;
+        } else if (key == "EdgeMargin") {
+            if (!ParsePresetDouble(val, dv) || dv < 0.0) {
+                ::MessageBoxA(hDlg, "EdgeMargin は 0 以上である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.edge_margin = dv;
+        } else if (key == "EdgeGapMode") {
+            if (!ParsePresetInt(val, iv) || iv < 0 || iv > 3) {
+                ::MessageBoxA(hDlg, "EdgeGapMode の値が範囲外です (0〜3)。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.edge_gap_mode = iv;
+        } else if (key == "EdgeGapSize") {
+            if (!ParsePresetDouble(val, dv) || dv < 0.0) {
+                ::MessageBoxA(hDlg, "EdgeGapSize は 0 以上である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.edge_gap_size = dv;
+        } else if (key == "MillHoleMinDiameter") {
+            if (!ParsePresetDouble(val, dv) || dv < 0.0) {
+                ::MessageBoxA(hDlg, "MillHoleMinDiameter は 0 以上である必要があります。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newOpts.mill_hole_min_diameter = dv;
+        } else if (key == "AutoExportNci") {
+            if (!ParsePresetInt(val, iv) || (iv != 0 && iv != 1)) {
+                ::MessageBoxA(hDlg, "AutoExportNci の値が不正です。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newAutoExport = iv;
+        } else if (key == "PrefixNciByBoard") {
+            if (!ParsePresetInt(val, iv) || (iv != 0 && iv != 1)) {
+                ::MessageBoxA(hDlg, "PrefixNciByBoard の値が不正です。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+                return;
+            }
+            newPrefix = iv;
+        } else if (key == "CutCuSpindle" && ParsePresetInt(val, iv) && iv > 0) {
+            newCut.copper_spindle = iv;
+        } else if (key == "CutCuFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+            newCut.copper_feed = dv;
+        } else if (key == "CutCuZFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+            newCut.copper_zfeed = dv;
+        } else if (key == "CutCuR" && ParsePresetDouble(val, dv)) {
+            newCut.copper_r = dv;
+        } else if (key == "CutCuZCut" && ParsePresetDouble(val, dv)) {
+            newCut.copper_zcut = dv;
+        } else if (key == "CutEdSpindle" && ParsePresetInt(val, iv) && iv > 0) {
+            newCut.edge_spindle = iv;
+        } else if (key == "CutEdFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+            newCut.edge_feed = dv;
+        } else if (key == "CutEdZFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+            newCut.edge_zfeed = dv;
+        } else if (key == "CutEdR" && ParsePresetDouble(val, dv)) {
+            newCut.edge_r = dv;
+        } else if (key == "CutEdDeepFinal" && ParsePresetDouble(val, dv)) {
+            newCut.edge_deep_final = dv;
+        } else if (key == "CutEdZStep" && ParsePresetDouble(val, dv)) {
+            newCut.edge_zstep = dv;
+        } else if (key == "CutDrSpindle" && ParsePresetInt(val, iv) && iv > 0) {
+            newCut.drill_spindle = iv;
+        } else if (key == "CutDrFeed" && ParsePresetDouble(val, dv) && dv > 0.0) {
+            newCut.drill_feed = dv;
+        } else if (key == "CutDrR" && ParsePresetDouble(val, dv)) {
+            newCut.drill_r = dv;
+        } else if (key == "CutDrZ" && ParsePresetDouble(val, dv)) {
+            newCut.drill_z = dv;
+        } else if (key == "CutDrCircle" && ParsePresetInt(val, iv) && (iv == 0 || iv == 1)) {
+            newCut.drill_circle = iv;
+        }
+    }
+
+    if (!hasHeader) {
+        ::MessageBoxA(hDlg, "[ReadKiCadPreset] セクションが見つかりません。", "ReadKiCad", MB_OK | MB_ICONSTOP);
+        return;
+    }
+
+    g_options = newOpts;
+    g_cuttingParams = newCut;
+    g_autoExportNci = newAutoExport;
+    g_prefixNciByBoard = newPrefix;
+    InitOptionControls(hDlg);
+    ::MessageBoxA(hDlg, "プリセットを読み込みました。", "ReadKiCad", MB_OK | MB_ICONINFORMATION);
+}
+
 static INT_PTR CALLBACK OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     UNREFERENCED_PARAMETER(lParam);
@@ -1060,6 +1393,14 @@ static INT_PTR CALLBACK OptionsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARA
 
         case IDC_BTN_CUTTING_PARAMS:
             ::DialogBoxParamA(g_hModule, MAKEINTRESOURCEA(IDD_CUTTING_PARAMS), hDlg, CuttingDlgProc, 0);
+            return TRUE;
+
+        case IDC_BTN_PRESET_SAVE:
+            SavePresetWithDialog(hDlg);
+            return TRUE;
+
+        case IDC_BTN_PRESET_LOAD:
+            LoadPresetWithDialog(hDlg);
             return TRUE;
 
         case IDOK:

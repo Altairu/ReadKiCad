@@ -824,6 +824,45 @@ static void AutoFillCompanionFiles(HWND hDlg, const std::wstring& selectedPath)
     std::wstring bestNpth;
     int bestCopperScore = -1;
 
+    // 同じフォルダの .gbrjob があれば対象ファイルと基板厚を優先取得する
+    {
+        std::wstring jobPattern = dirWithSlash + L"*.gbrjob";
+        WIN32_FIND_DATAW jfd;
+        HANDLE hJob = ::FindFirstFileW(jobPattern.c_str(), &jfd);
+        if (hJob != INVALID_HANDLE_VALUE) {
+            std::wstring jobPath = dirWithSlash + jfd.cFileName;
+            ::FindClose(hJob);
+            std::string jobUtf8;
+            if (ConvertWideToUtf8(jobPath.c_str(), jobUtf8)) {
+                RkGbrJobInfo jobInfo;
+                char jobErr[256] = { 0 };
+                if (rk_parse_gbrjob(jobUtf8.c_str(), &jobInfo, jobErr, sizeof(jobErr))) {
+                    std::wstring w;
+                    if (jobInfo.copper_bottom[0] != '\0' && ConvertUtf8ToWide(jobInfo.copper_bottom, w)) {
+                        bestCopper = dirWithSlash + w;
+                        bestCopperScore = 100;
+                    } else if (jobInfo.copper_top[0] != '\0' && ConvertUtf8ToWide(jobInfo.copper_top, w)) {
+                        bestCopper = dirWithSlash + w;
+                        bestCopperScore = 90;
+                    }
+                    if (jobInfo.profile[0] != '\0' && ConvertUtf8ToWide(jobInfo.profile, w)) {
+                        bestEdge = dirWithSlash + w;
+                    }
+                    if (jobInfo.has_board_thickness && jobInfo.board_thickness_mm > 0.0) {
+                        wchar_t msg[256];
+                        ::swprintf_s(
+                            msg,
+                            L".gbrjob から基板厚 %.2f mm を検出しました。\n外形加工の最終 Z 座標 (例: -%.2f mm) を「切削条件設定 (.nci)...」で確認・調整してください。",
+                            jobInfo.board_thickness_mm,
+                            jobInfo.board_thickness_mm + 0.1
+                        );
+                        ::MessageBoxW(hDlg, msg, L"ReadKiCad", MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+            }
+        }
+    }
+
     WIN32_FIND_DATAW fd;
     HANDLE hFind = ::FindFirstFileW(searchPattern.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) {

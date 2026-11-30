@@ -282,6 +282,7 @@ static void LoadOptionsFromRegistry(void)
     g_options.edge_margin = RegReadDouble(hKey, "EdgeMargin", g_options.edge_margin);
     g_options.edge_gap_mode = static_cast<int32_t>(RegReadDword(hKey, "EdgeGapMode", static_cast<DWORD>(g_options.edge_gap_mode)));
     g_options.edge_gap_size = RegReadDouble(hKey, "EdgeGapSize", g_options.edge_gap_size);
+    g_options.mill_hole_min_diameter = RegReadDouble(hKey, "MillHoleMinDiameter", g_options.mill_hole_min_diameter);
 
     g_autoExportNci = static_cast<int32_t>(RegReadDword(hKey, "AutoExportNci", 0));
     g_prefixNciByBoard = static_cast<int32_t>(RegReadDword(hKey, "PrefixNciByBoard", 0));
@@ -325,6 +326,7 @@ static void SaveOptionsToRegistry(void)
     RegWriteDouble(hKey, "EdgeMargin", g_options.edge_margin);
     RegWriteDword(hKey, "EdgeGapMode", static_cast<DWORD>(g_options.edge_gap_mode));
     RegWriteDouble(hKey, "EdgeGapSize", g_options.edge_gap_size);
+    RegWriteDouble(hKey, "MillHoleMinDiameter", g_options.mill_hole_min_diameter);
 
     RegWriteDword(hKey, "AutoExportNci", static_cast<DWORD>(g_autoExportNci));
     RegWriteDword(hKey, "PrefixNciByBoard", static_cast<DWORD>(g_prefixNciByBoard));
@@ -430,6 +432,9 @@ static void InitOptionControls(HWND hDlg)
     FormatDouble(g_options.edge_gap_size, buf, sizeof(buf));
     ::SetDlgItemTextA(hDlg, IDC_EDIT_EDGE_GAP_SIZE, buf);
 
+    FormatDouble(g_options.mill_hole_min_diameter, buf, sizeof(buf));
+    ::SetDlgItemTextA(hDlg, IDC_EDIT_MILL_HOLE_DIA, buf);
+
     ::CheckDlgButton(hDlg, IDC_CHK_AUTO_EXPORT_NCI, g_autoExportNci ? BST_CHECKED : BST_UNCHECKED);
 
     UpdateIsolationControlsState(hDlg);
@@ -515,6 +520,7 @@ static BOOL ApplyOptionControls(HWND hDlg)
     double edgeToolDia = g_options.edge_tool_diameter;
     double edgeMargin = g_options.edge_margin;
     double edgeGapSize = g_options.edge_gap_size;
+    double millHoleDia = g_options.mill_hole_min_diameter;
     if (::IsWindowEnabled(::GetDlgItem(hDlg, IDC_EDIT_EDGE_TOOL_DIA))) {
         if (!ReadDoubleEdit(hDlg, IDC_EDIT_EDGE_TOOL_DIA, edgeToolDia) || edgeToolDia <= 0.0) {
             ::MessageBoxA(hDlg, "外形ツール径には 0 より大きい数値を入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
@@ -554,7 +560,13 @@ static BOOL ApplyOptionControls(HWND hDlg)
     g_options.edge_tool_diameter = edgeToolDia;
     g_options.edge_margin = edgeMargin;
     g_options.edge_gap_mode = gapMode;
+    if (!ReadDoubleEdit(hDlg, IDC_EDIT_MILL_HOLE_DIA, millHoleDia) || millHoleDia < 0.0) {
+        ::MessageBoxA(hDlg, "大径穴エンドミル化しきい値には 0 以上の数値を入力してください。", "ReadKiCad", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
     g_options.edge_gap_size = edgeGapSize;
+    g_options.mill_hole_min_diameter = millHoleDia;
     g_autoExportNci = (::IsDlgButtonChecked(hDlg, IDC_CHK_AUTO_EXPORT_NCI) == BST_CHECKED) ? 1 : 0;
     return TRUE;
 }

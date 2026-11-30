@@ -932,35 +932,11 @@ impl GerberParser {
                         .map(|a| a.stroke_width())
                         .unwrap_or(0.1);
                     if self.interp_mode == 1 {
-                        if let Some(Aperture::Rectangle {
-                            width: rw,
-                            height: rh,
-                            ..
-                        }) = current_ap
-                        {
-                            if rw > 1e-6 && rh > 1e-6 {
-                                let hw = rw * 0.5;
-                                let hh = rh * 0.5;
-                                let sweep_pts = [
-                                    Point2::new(self.x - hw, self.y - hh),
-                                    Point2::new(self.x + hw, self.y - hh),
-                                    Point2::new(self.x + hw, self.y + hh),
-                                    Point2::new(self.x - hw, self.y + hh),
-                                    Point2::new(new_x - hw, new_y - hh),
-                                    Point2::new(new_x + hw, new_y - hh),
-                                    Point2::new(new_x + hw, new_y + hh),
-                                    Point2::new(new_x - hw, new_y + hh),
-                                ];
-                                let hull = Self::convex_hull(&sweep_pts);
-                                if hull.len() >= 3 {
-                                    self.geometry.push_polygon(PolygonShape {
-                                        points: hull,
-                                        polarity: self.polarity,
-                                    });
-                                    self.x = new_x;
-                                    self.y = new_y;
-                                    return Ok(());
-                                }
+                        if let Some(ref ap) = current_ap {
+                            if self.sweep_aperture_segment(ap, Point2::new(self.x, self.y), Point2::new(new_x, new_y)) {
+                                self.x = new_x;
+                                self.y = new_y;
+                                return Ok(());
                             }
                         }
                         self.geometry.push_segment(Segment {
@@ -971,6 +947,21 @@ impl GerberParser {
                         });
                     } else {
                         let center = self.compute_arc_center(self.x, self.y, new_x, new_y, i_val, j_val);
+                        if let Some(ref ap) = current_ap {
+                            if !matches!(ap, Aperture::Circle { .. })
+                                && self.sweep_aperture_arc(
+                                    ap,
+                                    Point2::new(self.x, self.y),
+                                    Point2::new(new_x, new_y),
+                                    center,
+                                    self.interp_mode == 2,
+                                )
+                            {
+                                self.x = new_x;
+                                self.y = new_y;
+                                return Ok(());
+                            }
+                        }
                         self.geometry.push_arc(ArcSegment {
                             start: Point2::new(self.x, self.y),
                             end: Point2::new(new_x, new_y),
@@ -1278,6 +1269,217 @@ impl GerberParser {
                 polarity: Polarity::Clear,
             });
         }
+    }
+
+    fn aperture_local_polygons(ap: &Aperture) -> Option<Vec<Vec<Point2>>> {
+        let origin = Point2::new(0.0, 0.0);
+        match ap {
+            Aperture::Circle { .. } => None,
+            Aperture::Rectangle { width, height, .. } => {
+                if *width <= 1e-6 || *height <= 1e-6 {
+                    return None;
+                }
+                let hw = width * 0.5;
+                let hh = height * 0.5;
+                Some(vec![vec![
+                    Point2::new(-hw, -hh),
+                    Point2::new(hw, -hh),
+                    Point2::new(hw, hh),
+                    Point2::new(-hw, hh),
+                ]])
+            }
+            Aperture::Obround { width, height, .. } => {
+                if *width <= 1e-6 || *height <= 1e-6 {
+                    return None;
+                }
+                Some(vec![Self::make_obround_points(origin, *width, *height)])
+            }
+            Aperture::Polygon {
+                outer_diameter,
+                vertices,
+                rotation_deg,
+                ..
+            } => {
+                if *outer_diameter <= 1e-6 || *vertices < 3 {
+                    return None;
+                }
+                Some(vec![Self::make_regular_polygon(
+                    origin,
+                    outer_diameter * 0.5,
+                    *vertices,
+                    *rotation_deg,
+                )])
+            }
+            Aperture::Macro { primitives } => {
+                let mut polys = Vec::new();
+                for prim in primitives {
+                    if !prim.exposure() {
+                        continue;
+                    }
+                    match prim {
+                        MacroPrimitive::Circle {
+                            diameter,
+                            center,
+                            rotation_deg,
+                            ..
+                        } if *diameter > 1e-6 => {
+                            let c = Self::rotate_point(*center, *rotation_deg);
+                            polys.push(Self::make_regular_polygon(c, diameter * 0.5, 16, 0.0));
+                        }
+                        MacroPrimitive::Polygon {
+                            vertices,
+                            center,
+                            diameter,
+                            rotation_deg,
+                            ..
+                        } if *diameter > 1e-6 && *vertices >= 3 => {
+                            let c = Self::rotate_point(*center, *rotation_deg);
+                            polys.push(Self::make_regular_polygon(
+                                c,
+                                diameter * 0.5,
+                                *vertices,
+                                *rotation_deg,
+                            ));
+                        }
+                        MacroPrimitive::CenterLine {
+                            width,
+                            height,
+                            center,
+                            rotation_deg,
+                            ..
+                        } if *width > 1e-6 && *height > 1e-6 => {
+                            let hw = width * 0.5;
+                            let hh = height * 0.5;
+                            let pts = [
+                                Point2::new(center.x - hw, center.y - hh),
+                                Point2::new(center.x + hw, center.y - hh),
+                                Point2::new(center.x + hw, center.y + hh),
+                                Point2::new(center.x - hw, center.y + hh),
+                            ]
+                            .into_iter()
+                            .map(|p| Self::rotate_point(p, *rotation_deg))
+                            .collect();
+                            polys.push(pts);
+                        }
+                        MacroPrimitive::VectorLine {
+                            width,
+                            start,
+                            end,
+                            rotation_deg,
+                            ..
+                        } if *width > 1e-6 => {
+                            let dx = end.x - start.x;
+                            let dy = end.y - start.y;
+                            let len = (dx * dx + dy * dy).sqrt();
+                            if len > 1e-6 {
+                                let nx = -dy / len * (width * 0.5);
+                                let ny = dx / len * (width * 0.5);
+                                let pts = [
+                                    Point2::new(start.x + nx, start.y + ny),
+                                    Point2::new(end.x + nx, end.y + ny),
+                                    Point2::new(end.x - nx, end.y - ny),
+                                    Point2::new(start.x - nx, start.y - ny),
+                                ]
+                                .into_iter()
+                                .map(|p| Self::rotate_point(p, *rotation_deg))
+                                .collect();
+                                polys.push(pts);
+                            }
+                        }
+                        MacroPrimitive::Outline {
+                            points,
+                            rotation_deg,
+                            ..
+                        } if points.len() >= 3 => {
+                            let pts = points
+                                .iter()
+                                .map(|p| Self::rotate_point(*p, *rotation_deg))
+                                .collect();
+                            polys.push(pts);
+                        }
+                        _ => {}
+                    }
+                }
+                if polys.is_empty() {
+                    None
+                } else {
+                    Some(polys)
+                }
+            }
+        }
+    }
+
+    fn sweep_aperture_segment(&mut self, ap: &Aperture, p1: Point2, p2: Point2) -> bool {
+        let Some(local_polys) = Self::aperture_local_polygons(ap) else {
+            return false;
+        };
+        let mut pushed = false;
+        for poly in local_polys {
+            let mut sweep_pts = Vec::with_capacity(poly.len() * 2);
+            for pt in &poly {
+                sweep_pts.push(Point2::new(p1.x + pt.x, p1.y + pt.y));
+                sweep_pts.push(Point2::new(p2.x + pt.x, p2.y + pt.y));
+            }
+            let hull = Self::convex_hull(&sweep_pts);
+            if hull.len() >= 3 {
+                self.geometry.push_polygon(PolygonShape {
+                    points: hull,
+                    polarity: self.polarity,
+                });
+                pushed = true;
+            }
+        }
+        pushed
+    }
+
+    fn sweep_aperture_arc(
+        &mut self,
+        ap: &Aperture,
+        start: Point2,
+        end: Point2,
+        center: Point2,
+        clockwise: bool,
+    ) -> bool {
+        let r = center.distance_to(&start);
+        if r <= 1e-6 {
+            return false;
+        }
+        let a_start = (start.y - center.y).atan2(start.x - center.x);
+        let a_end = (end.y - center.y).atan2(end.x - center.x);
+        let mut delta = a_end - a_start;
+        if clockwise {
+            if delta >= 0.0 {
+                delta -= 2.0 * PI;
+            }
+            if delta.abs() < 1e-6 && start.distance_to(&end) < 1e-4 {
+                delta = -2.0 * PI;
+            }
+        } else {
+            if delta <= 0.0 {
+                delta += 2.0 * PI;
+            }
+            if delta.abs() < 1e-6 && start.distance_to(&end) < 1e-4 {
+                delta = 2.0 * PI;
+            }
+        }
+
+        let steps = ((delta.abs() * 18.0 / PI).ceil() as usize).clamp(4, 72);
+        let mut prev = start;
+        let mut pushed = false;
+        for i in 1..=steps {
+            let t = (i as f64) / (steps as f64);
+            let ang = a_start + delta * t;
+            let next = if i == steps {
+                end
+            } else {
+                Point2::new(center.x + r * ang.cos(), center.y + r * ang.sin())
+            };
+            if self.sweep_aperture_segment(ap, prev, next) {
+                pushed = true;
+            }
+            prev = next;
+        }
+        pushed
     }
 
     fn rotate_point(p: Point2, deg: f64) -> Point2 {

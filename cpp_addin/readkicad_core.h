@@ -145,6 +145,21 @@ int32_t rk_export_nci_files_ex(
     size_t err_buf_len
 );
 
+typedef struct RkGbrJobInfo {
+    char copper_top[260];
+    char copper_bottom[260];
+    char profile[260];
+    double board_thickness_mm;
+    int32_t has_board_thickness;
+} RkGbrJobInfo;
+
+int32_t rk_parse_gbrjob(
+    const char* path_utf8,
+    RkGbrJobInfo* out_info,
+    char* err_buf,
+    size_t err_buf_len
+);
+
 #ifdef __cplusplus
 }
 #endif

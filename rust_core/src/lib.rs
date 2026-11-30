@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::core::copper::{generate_copper_contours, generate_isolation_contours};
 use crate::core::edge::{generate_edge_cuts_paths, EdgeCutMode, EdgeGapMode};
 use crate::core::excellon::ExcellonParser;
+use crate::core::gbrjob::parse_gbrjob_file;
 use crate::core::geometry::{Bounds, DrillData, Geometry, Point2};
 use crate::core::gerber::GerberParser;
 use crate::core::mirror::{mirror_drill_data, mirror_geometry, MirrorAxis};
@@ -995,6 +996,79 @@ pub unsafe extern "C" fn rk_export_nci_files(
     )
 }
 
+#[repr(C)]
+pub struct RkGbrJobInfo {
+    pub copper_top: [c_char; 260],
+    pub copper_bottom: [c_char; 260],
+    pub profile: [c_char; 260],
+    pub board_thickness_mm: f64,
+    pub has_board_thickness: i32,
+}
+
+fn copy_str_to_buf<const N: usize>(s: &str) -> [c_char; N] {
+    let mut buf = [0 as c_char; N];
+    let bytes = s.as_bytes();
+    let copy_len = bytes.len().min(N - 1);
+    for i in 0..copy_len {
+        buf[i] = bytes[i] as c_char;
+    }
+    buf
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rk_parse_gbrjob(
+    path_utf8: *const c_char,
+    out_info: *mut RkGbrJobInfo,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
+    if path_utf8.is_null() || out_info.is_null() {
+        write_err(err_buf, err_buf_len, "Invalid pointer argument.");
+        return 0;
+    }
+    *out_info = RkGbrJobInfo {
+        copper_top: [0; 260],
+        copper_bottom: [0; 260],
+        profile: [0; 260],
+        board_thickness_mm: 0.0,
+        has_board_thickness: 0,
+    };
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let s = CStr::from_ptr(path_utf8)
+            .to_str()
+            .map_err(|_| ".gbrjob パスの UTF-8 変換に失敗しました。".to_string())?;
+        parse_gbrjob_file(Path::new(s))
+    }));
+
+    match result {
+        Ok(Ok(info)) => {
+            if let Some(ref top) = info.copper_top {
+                (*out_info).copper_top = copy_str_to_buf(top);
+            }
+            if let Some(ref bot) = info.copper_bottom {
+                (*out_info).copper_bottom = copy_str_to_buf(bot);
+            }
+            if let Some(ref prof) = info.profile {
+                (*out_info).profile = copy_str_to_buf(prof);
+            }
+            if let Some(th) = info.board_thickness_mm {
+                (*out_info).board_thickness_mm = th;
+                (*out_info).has_board_thickness = 1;
+            }
+            1
+        }
+        Ok(Err(msg)) => {
+            write_err(err_buf, err_buf_len, &msg);
+            0
+        }
+        Err(_) => {
+            write_err(err_buf, err_buf_len, "Unexpected panic in rk_parse_gbrjob.");
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1919,6 +1993,26 @@ M30
         assert_eq!(layers(&plain), vec!["Copper"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_gbrjob_extracts_files_and_thickness() {
+        let json = r#"{
+  "Header": { "GenerationSoftware": { "Vendor": "KiCad" } },
+  "GeneralSpecs": { "BoardThickness": 1.6, "LayerNumber": 2 },
+  "FilesAttributes": [
+    { "Path": "board-F_Cu.gtl", "FileFunction": "Copper,L1,Top", "FilePolarity": "Positive" },
+    { "Path": "board-B_Cu.gbl", "FileFunction": "Copper,L2,Bot", "FilePolarity": "Positive" },
+    { "Path": "board-Edge_Cuts.gm1", "FileFunction": "Profile", "FilePolarity": "Positive" }
+  ]
+}"#;
+        let info = crate::core::gbrjob::parse_gbrjob_str(json).unwrap();
+        assert_eq!(info.copper_top.as_deref(), Some("board-F_Cu.gtl"));
+        assert_eq!(info.copper_bottom.as_deref(), Some("board-B_Cu.gbl"));
+        assert_eq!(info.profile.as_deref(), Some("board-Edge_Cuts.gm1"));
+        assert_eq!(info.board_thickness_mm, Some(1.6));
+
+        assert!(crate::core::gbrjob::parse_gbrjob_str("not json").is_err());
     }
 
     #[test]

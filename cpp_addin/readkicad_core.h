@@ -50,6 +50,7 @@ typedef struct RkOptions {
     double edge_margin;
     int32_t edge_gap_mode;
     double edge_gap_size;
+    double mill_hole_min_diameter;
 } RkOptions;
 
 typedef struct RkCuttingParams {

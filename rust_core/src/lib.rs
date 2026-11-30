@@ -425,6 +425,43 @@ fn infer_copper_layer_name(path: &Path) -> &'static str {
     }
 }
 
+/// Gerber X2 の TF.FileFunction から判別したレイヤ種別
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum X2Function {
+    CopperTop,
+    CopperBottom,
+    Profile,
+    Unknown,
+}
+
+/// TF.FileFunction の値 (例: "Copper,L1,Top") を種別へ変換する
+fn parse_x2_file_function(content: &str) -> X2Function {
+    for raw in content.split(['%', '*']) {
+        let s = raw.trim();
+        let Some(rest) = s.strip_prefix("TF.FileFunction,") else {
+            continue;
+        };
+        let fields: Vec<String> = rest.split(',').map(|f| f.trim().to_lowercase()).collect();
+        return match fields.first().map(String::as_str) {
+            Some("profile") => X2Function::Profile,
+            Some("copper") => match fields.last().map(String::as_str) {
+                Some("top") => X2Function::CopperTop,
+                Some("bot") => X2Function::CopperBottom,
+                _ => X2Function::Unknown,
+            },
+            _ => X2Function::Unknown,
+        };
+    }
+    X2Function::Unknown
+}
+
+fn read_x2_file_function(path: &Path) -> X2Function {
+    match std::fs::read(path) {
+        Ok(bytes) => parse_x2_file_function(&String::from_utf8_lossy(&bytes)),
+        Err(_) => X2Function::Unknown,
+    }
+}
+
 enum ParsedInput {
     Edge(Geometry),
     Copper { layer: &'static str, geometry: Geometry },
@@ -492,11 +529,22 @@ pub fn load_kicad_inputs(inputs: &[InputFileSpec], opts: &RkOptions) -> Result<C
                     }
                     let b = geometry.bounds();
                     total_bounds.merge(&b);
-                    if is_edge_cuts_file(path) {
+                    let name_layer = infer_copper_layer_name(path);
+                    // ファイル名で判別できない場合のみ Gerber X2 の TF.FileFunction を参照する
+                    let x2 = if !is_edge_cuts_file(path) && name_layer == "Copper" {
+                        read_x2_file_function(path)
+                    } else {
+                        X2Function::Unknown
+                    };
+                    if is_edge_cuts_file(path) || x2 == X2Function::Profile {
                         edge_bounds.merge(&b);
                         parsed_items.push(ParsedInput::Edge(geometry));
                     } else {
-                        let layer = infer_copper_layer_name(path);
+                        let layer = match x2 {
+                            X2Function::CopperTop => "F_Cu",
+                            X2Function::CopperBottom => "B_Cu",
+                            _ => name_layer,
+                        };
                         parsed_items.push(ParsedInput::Copper { layer, geometry });
                     }
                 }
@@ -1808,6 +1856,52 @@ M30
         assert!((slot_data.slots[0].start.y - 20.0).abs() < 1e-4);
         assert!((slot_data.slots[0].end.x - 15.0).abs() < 1e-4);
         assert!((slot_data.slots[0].end.y - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_x2_file_function_parse_rules() {
+        assert_eq!(parse_x2_file_function("%TF.FileFunction,Copper,L1,Top*%"), X2Function::CopperTop);
+        assert_eq!(parse_x2_file_function("%TF.FileFunction,Copper,L2,Bot*%"), X2Function::CopperBottom);
+        assert_eq!(parse_x2_file_function("%TF.FileFunction,Profile,NP*%"), X2Function::Profile);
+        assert_eq!(parse_x2_file_function("%TF.FileFunction,Copper,L2,Inr*%"), X2Function::Unknown);
+        assert_eq!(parse_x2_file_function("%TF.FileFunction,Soldermask,Top*%"), X2Function::Unknown);
+        assert_eq!(parse_x2_file_function("%FSLAX46Y46*%"), X2Function::Unknown);
+    }
+
+    #[test]
+    fn test_x2_file_function_used_when_filename_is_ambiguous() {
+        let dir = std::env::temp_dir().join("readkicad_issue4_x2_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.5*%\nD10*\nX0Y0D02*\nX10000000Y0D01*\nM02*\n";
+        let bot = dir.join("a.gbr");
+        let edge = dir.join("b.gbr");
+        let plain = dir.join("c.gbr");
+        std::fs::write(&bot, format!("%TF.FileFunction,Copper,L2,Bot*%\n{}", body)).unwrap();
+        std::fs::write(&edge, format!("%TF.FileFunction,Profile,NP*%\n{}", body)).unwrap();
+        std::fs::write(&plain, body).unwrap();
+        let opts = RkOptions::default();
+
+        let layers = |p: &Path| -> Vec<String> {
+            let doc = load_kicad_files(&[p], &opts).unwrap();
+            let mut v: Vec<String> = doc
+                .primitives
+                .iter()
+                .map(|pr| {
+                    let end = pr.layer.iter().position(|&c| c == 0).unwrap_or(64);
+                    let bytes: Vec<u8> = pr.layer[..end].iter().map(|&c| c as u8).collect();
+                    String::from_utf8(bytes).unwrap()
+                })
+                .collect();
+            v.dedup();
+            v
+        };
+        assert_eq!(layers(&bot), vec!["B_Cu"]);
+        assert_eq!(layers(&edge), vec!["Edge_Cuts"]);
+        // 属性なしは従来どおり Copper へフォールバックする
+        assert_eq!(layers(&plain), vec!["Copper"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

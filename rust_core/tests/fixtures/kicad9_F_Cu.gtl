@@ -1,0 +1,23 @@
+G04 Created by KiCad (PCBNEW 9.0.0) date 2026-01-01*
+%TF.GenerationSoftware,KiCad,Pcbnew,9.0.0*%
+%TF.FileFunction,Copper,L1,Top*%
+%TF.FilePolarity,Positive*%
+%FSLAX46Y46*%
+G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*
+%MOMM*%
+%LPD*%
+G01*
+G04 APERTURE LIST*
+%TA.AperFunction,SMDPad,CuDef*%
+%ADD10R,2.000000X1.000000*%
+%TD*%
+%TA.AperFunction,Conductor*%
+%ADD11C,0.500000*%
+%TD*%
+G04 APERTURE END LIST*
+D10*
+X105000000Y-105000000D03*
+D11*
+X105000000Y-105000000D02*
+X115000000Y-105000000D01*
+M02*

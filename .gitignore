@@ -14,3 +14,4 @@ cpp_addin/.vs/
 *.aps
 release/
 NCVC.SDK/
+.gemini/

@@ -44,7 +44,7 @@
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
       <PreprocessorDefinitions>_WINDOWS;NDEBUG;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <SDLCheck>true</SDLCheck>
-      <AdditionalIncludeDirectories>$(NCVC_SDK_DIR)\include;..\..\NCVC.SDK\include;..\..\_deps\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(NCVC_SDK_INCLUDE_DIR);$(NCVC_SDK_DIR)\include;..\..\_deps\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/source-charset:utf-8 /execution-charset:.932 %(AdditionalOptions)</AdditionalOptions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
     </ClCompile>
@@ -57,7 +57,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>.\ReadKiCad.def</ModuleDefinitionFile>
-      <AdditionalLibraryDirectories>$(NCVC_SDK_DIR)\lib\x64;..\..\NCVC.SDK\lib\x64;..\..\_deps\lib\x64;..\rust_core\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(NCVC_SDK_LIB_DIR);$(NCVC_SDK_DIR)\lib\x64;..\..\_deps\lib\x64;..\rust_core\target\release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>NCVC.lib;readkicad_core.lib;synchronization.lib;ws2_32.lib;userenv.lib;bcrypt.lib;ntdll.lib;advapi32.lib;comdlg32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>

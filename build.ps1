@@ -1,5 +1,7 @@
 ﻿param(
     [string]$SdkDir = "",
+    [string]$IncludeDir = "",
+    [string]$LibDir = "",
     [string]$PlatformToolset = ""
 )
 
@@ -60,10 +62,25 @@ $msbuildArgs = @(
     "/p:PlatformToolset=$PlatformToolset",
     "/m"
 )
+if ([string]::IsNullOrWhiteSpace($SdkDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_DIR)) {
+    $SdkDir = $env:NCVC_SDK_DIR
+}
+if ([string]::IsNullOrWhiteSpace($IncludeDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_INCLUDE_DIR)) {
+    $IncludeDir = $env:NCVC_SDK_INCLUDE_DIR
+}
+if ([string]::IsNullOrWhiteSpace($LibDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_LIB_DIR)) {
+    $LibDir = $env:NCVC_SDK_LIB_DIR
+}
 if (-not [string]::IsNullOrWhiteSpace($SdkDir)) {
     $msbuildArgs += "/p:NCVC_SDK_DIR=$SdkDir"
 }
-
+if (-not [string]::IsNullOrWhiteSpace($IncludeDir)) {
+    $msbuildArgs += "/p:NCVC_SDK_INCLUDE_DIR=$IncludeDir"
+}
+if (-not [string]::IsNullOrWhiteSpace($LibDir)) {
+    $msbuildArgs += "/p:NCVC_SDK_LIB_DIR=$LibDir"
+}
+Write-Host "MSBuild Args: $($msbuildArgs -join ' ')"
 & $msbuild @msbuildArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -62,9 +62,6 @@ $msbuildArgs = @(
     "/p:PlatformToolset=$PlatformToolset",
     "/m"
 )
-if ([string]::IsNullOrWhiteSpace($SdkDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_DIR)) {
-    $SdkDir = $env:NCVC_SDK_DIR
-}
 if ([string]::IsNullOrWhiteSpace($IncludeDir) -and -not [string]::IsNullOrWhiteSpace($env:NCVC_SDK_INCLUDE_DIR)) {
     $IncludeDir = $env:NCVC_SDK_INCLUDE_DIR
 }

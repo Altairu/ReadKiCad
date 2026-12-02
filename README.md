@@ -48,6 +48,12 @@ GitHub の [Releases ページ](https://github.com/Altairu/ReadKiCad/releases) �
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -SdkDir "C:\path\to\NCVC.SDK"
 ```
 
+インクルードファイルとライブラリファイルを別々に管理している場合は、`-IncludeDir` / `-LibDir` オプション（または環境変数 `NCVC_SDK_INCLUDE_DIR` / `NCVC_SDK_LIB_DIR`）で個別に指定することもできます。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -IncludeDir "C:\path\to\include" -LibDir "C:\path\to\lib\x64"
+```
+
 親ディレクトリに `NCVC.SDK` または `_deps` がある環境では引数なしでビルドできます。
 
 ```powershell
